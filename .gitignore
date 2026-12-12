@@ -1,0 +1,4 @@
+/gna
+*.db
+*.db-shm
+*.db-wal
