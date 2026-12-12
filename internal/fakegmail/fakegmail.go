@@ -1,0 +1,281 @@
+// Package fakegmail is one Google account's in-memory Gmail mailbox behind httptest, for
+// tests. It models what Gná uses: profile, history (paged, with expiry), message list
+// and metadata, the OAuth token endpoint (authorization code and refresh), userinfo,
+// injected failures and expired access tokens.
+package fakegmail
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/progamesigner/gna/internal/gmail"
+)
+
+type message struct {
+	id, thread string
+	labels     []string
+	date       int64
+}
+
+type record struct {
+	id      int64
+	label   bool
+	message string
+	added   []string
+}
+
+type failure struct {
+	status int
+	body   any
+}
+
+type Server struct {
+	*httptest.Server
+	// RefreshToken is the only refresh token the token endpoint accepts, and the one it
+	// issues for Code.
+	RefreshToken string
+	// Code is the only authorization code the token endpoint accepts.
+	Code string
+	// Email is the account's address, as userinfo reports it.
+	Email string
+	// Scopes are what the account granted, as the token endpoint reports them.
+	Scopes []string
+
+	mu            sync.Mutex
+	historyID     int64
+	seq           int
+	messages      map[string]*message
+	history       []record
+	expiredBefore int64
+	pageSize      int
+	failures      []failure
+	tokensIssued  int
+	expiredTokens map[string]bool
+}
+
+func New(t testing.TB) *Server {
+	s := &Server{
+		RefreshToken:  "good-refresh",
+		Code:          "good-code",
+		Email:         "me@example.com",
+		Scopes:        []string{"https://www.googleapis.com/auth/gmail.metadata", "openid", "https://www.googleapis.com/auth/userinfo.email"},
+		historyID:     1000,
+		messages:      map[string]*message{},
+		pageSize:      2,
+		expiredTokens: map[string]bool{},
+	}
+	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// Client is a Gmail client for this server with a fixed token and no retry delay.
+func (s *Server) Client() *gmail.Client {
+	return &gmail.Client{
+		BaseURL:    s.URL,
+		HTTP:       s.Server.Client(),
+		Token:      func(context.Context) (string, error) { return "token", nil },
+		Invalidate: func() {},
+		Retries:    3,
+		Delay:      func(int) time.Duration { return 0 },
+	}
+}
+
+// Add delivers a message and returns its id. An empty thread starts a new one; a zero
+// date means now.
+func (s *Server) Add(thread string, labels []string, date time.Time) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	id := fmt.Sprintf("m%06d", s.seq)
+	if date.IsZero() {
+		date = time.Now()
+	}
+	if thread == "" {
+		thread = id
+	}
+	s.historyID++
+	s.messages[id] = &message{id: id, thread: thread, labels: slices.Clone(labels), date: date.UnixMilli()}
+	s.history = append(s.history, record{id: s.historyID, message: id})
+	return id
+}
+
+func (s *Server) AddLabel(id, label string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.historyID++
+	m := s.messages[id]
+	if !slices.Contains(m.labels, label) {
+		m.labels = append(m.labels, label)
+	}
+	s.history = append(s.history, record{id: s.historyID, label: true, message: id, added: []string{label}})
+}
+
+// ExpireHistory makes every history id up to now too old, so history.list answers 404.
+func (s *Server) ExpireHistory() {
+	s.mu.Lock()
+	s.expiredBefore = s.historyID + 1
+	s.mu.Unlock()
+}
+
+// FailNext makes the next n Gmail API calls answer status with body.
+func (s *Server) FailNext(n, status int, body any) {
+	s.mu.Lock()
+	for range n {
+		s.failures = append(s.failures, failure{status, body})
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) ExpireToken(token string) {
+	s.mu.Lock()
+	s.expiredTokens[token] = true
+	s.mu.Unlock()
+}
+
+func (s *Server) TokensIssued() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tokensIssued
+}
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch r.URL.Path {
+	case "/token":
+		s.token(w, r)
+		return
+	case "/userinfo":
+		s.userinfo(w)
+		return
+	}
+	if len(s.failures) > 0 {
+		f := s.failures[0]
+		s.failures = s.failures[1:]
+		reply(w, f.status, f.body)
+		return
+	}
+	auth := r.Header.Get("Authorization")
+	if len(auth) > 7 && s.expiredTokens[auth[7:]] {
+		reply(w, 401, map[string]any{"error": map[string]any{"status": "UNAUTHENTICATED"}})
+		return
+	}
+	q := r.URL.Query()
+	const prefix = "/gmail/v1/users/me"
+	switch path := r.URL.Path; {
+	case path == prefix+"/profile":
+		reply(w, 200, map[string]any{"historyId": strconv.FormatInt(s.historyID, 10)})
+	case path == prefix+"/history":
+		s.listHistory(w, q.Get("startHistoryId"), q.Get("labelId"), q.Get("pageToken"))
+	case path == prefix+"/messages":
+		s.listMessages(w, q.Get("labelIds"), q.Get("pageToken"))
+	case len(path) > len(prefix+"/messages/"):
+		if m, ok := s.messages[path[len(prefix+"/messages/"):]]; ok {
+			reply(w, 200, render(m))
+		} else {
+			reply(w, 404, map[string]any{"error": map[string]any{"code": 404}})
+		}
+	default:
+		reply(w, 404, nil)
+	}
+}
+
+func (s *Server) token(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	f := r.PostForm
+	var refresh string
+	switch {
+	case f.Get("grant_type") == "refresh_token" && f.Get("refresh_token") == s.RefreshToken:
+	case f.Get("grant_type") == "authorization_code" && f.Get("code") == s.Code && f.Get("code_verifier") != "":
+		refresh = s.RefreshToken
+	default:
+		reply(w, 400, map[string]any{"error": "invalid_grant"})
+		return
+	}
+	s.tokensIssued++
+	body := map[string]any{"access_token": fmt.Sprintf("at-%d", s.tokensIssued), "expires_in": 3599,
+		"scope": strings.Join(s.Scopes, " ")}
+	if refresh != "" {
+		body["refresh_token"] = refresh
+	}
+	reply(w, 200, body)
+}
+
+func (s *Server) userinfo(w http.ResponseWriter) {
+	reply(w, 200, map[string]any{"email": s.Email, "email_verified": true})
+}
+
+func (s *Server) listHistory(w http.ResponseWriter, start, label, page string) {
+	from, _ := strconv.ParseInt(start, 10, 64)
+	if from < s.expiredBefore {
+		reply(w, 404, map[string]any{"error": map[string]any{"code": 404, "status": "NOT_FOUND"}})
+		return
+	}
+	var matching []record
+	for _, h := range s.history {
+		if h.id > from && slices.Contains(s.messages[h.message].labels, label) {
+			matching = append(matching, h)
+		}
+	}
+	offset, _ := strconv.Atoi(page)
+	body := map[string]any{"historyId": strconv.FormatInt(s.historyID, 10)}
+	var out []any
+	for _, h := range matching[min(offset, len(matching)):min(offset+s.pageSize, len(matching))] {
+		m := render(s.messages[h.message])
+		if h.label {
+			out = append(out, map[string]any{"id": strconv.FormatInt(h.id, 10),
+				"labelsAdded": []any{map[string]any{"message": m, "labelIds": h.added}}})
+		} else {
+			out = append(out, map[string]any{"id": strconv.FormatInt(h.id, 10),
+				"messagesAdded": []any{map[string]any{"message": m}}})
+		}
+	}
+	if len(out) > 0 {
+		body["history"] = out
+	}
+	if offset+s.pageSize < len(matching) {
+		body["nextPageToken"] = strconv.Itoa(offset + s.pageSize)
+	}
+	reply(w, 200, body)
+}
+
+func (s *Server) listMessages(w http.ResponseWriter, label, page string) {
+	var all []*message
+	for _, m := range s.messages {
+		if slices.Contains(m.labels, label) {
+			all = append(all, m)
+		}
+	}
+	slices.SortFunc(all, func(a, b *message) int { return strings.Compare(b.id, a.id) })
+	offset, _ := strconv.Atoi(page)
+	var out []any
+	for _, m := range all[min(offset, len(all)):min(offset+s.pageSize, len(all))] {
+		out = append(out, map[string]any{"id": m.id, "threadId": m.thread})
+	}
+	body := map[string]any{"messages": out}
+	if offset+s.pageSize < len(all) {
+		body["nextPageToken"] = strconv.Itoa(offset + s.pageSize)
+	}
+	reply(w, 200, body)
+}
+
+func render(m *message) map[string]any {
+	return map[string]any{"id": m.id, "threadId": m.thread, "labelIds": m.labels,
+		"internalDate": strconv.FormatInt(m.date, 10)}
+}
+
+func reply(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
