@@ -1,0 +1,316 @@
+package detector_test
+
+// The roadmap's phase-1 acceptance criteria for Gná detection.
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/progamesigner/gna/internal/detector"
+	"github.com/progamesigner/gna/internal/fakegmail"
+	"github.com/progamesigner/gna/internal/gmail"
+	"github.com/progamesigner/gna/internal/source"
+	"github.com/progamesigner/gna/internal/store"
+	"github.com/progamesigner/gna/internal/storetest"
+	"github.com/progamesigner/gna/internal/subscription"
+	"github.com/progamesigner/gna/internal/watch"
+)
+
+const label = "Label_billing"
+
+var quiet = storetest.Quiet
+
+type env struct {
+	t     *testing.T
+	ctx   context.Context
+	gmail *fakegmail.Server
+	db    *store.Store
+	dsn   string
+	d     *detector.Detector
+	sub   subscription.Subscription
+}
+
+// each runs f once per database backend with a fresh mailbox.
+func each(t *testing.T, f func(e *env)) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		e := &env{
+			t:     t,
+			ctx:   t.Context(),
+			gmail: fakegmail.New(t),
+			dsn:   dsn,
+			sub: subscription.Subscription{Identity: "personal", ID: "billing", Source: "gmail", Account: "me@example.com",
+				Filter: label, Trigger: "gmail-billing"},
+		}
+		e.open()
+		f(e)
+	})
+}
+
+// open (re)opens the database and builds a fresh detector, as a restarted process would.
+func (e *env) open() {
+	e.db = storetest.Open(e.t, e.dsn)
+	gm := &gmail.Source{
+		Client:         func(string) *gmail.Client { return e.gmail.Client() },
+		Store:          e.db,
+		ResyncSkew:     5 * time.Minute,
+		MaxResyncPages: 10,
+	}
+	e.d = &detector.Detector{Sources: map[string]source.Source{"gmail": gm}, Store: e.db, Log: quiet}
+}
+
+func (e *env) tick(want detector.Outcome) {
+	e.t.Helper()
+	got, err := e.d.Tick(e.ctx, e.sub)
+	if err != nil {
+		e.t.Fatalf("tick: %v", err)
+	}
+	if got != want {
+		e.t.Fatalf("tick = %+v, want %+v", got, want)
+	}
+}
+
+func (e *env) events() []store.Event {
+	e.t.Helper()
+	events, err := e.db.Events(e.ctx, e.sub.Identity, e.sub.ID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return events
+}
+
+func (e *env) messageIDs() []string {
+	var ids []string
+	for _, ev := range e.events() {
+		ids = append(ids, ev.ItemIDs...)
+	}
+	return ids
+}
+
+func (e *env) worker(poll time.Duration) *watch.Worker {
+	w := watch.StartWorker(e.sub, e.d.Tick, poll, watch.Backoff{Base: 10 * time.Millisecond, Max: 50 * time.Millisecond}, quiet)
+	e.t.Cleanup(w.Stop)
+	return w
+}
+
+func (e *env) hasCursor() bool { c, _ := e.db.Cursor(e.ctx, e.sub.Identity, e.sub.ID); return c != nil }
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+var baseline = detector.Outcome{Baseline: true}
+
+func events(n int) detector.Outcome { return detector.Outcome{Events: n} }
+
+func TestBaselineReportsNoExistingMail(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.gmail.Add("t-old", []string{label}, time.Time{})
+		e.tick(baseline)
+		e.tick(events(0))
+		if got := e.events(); len(got) != 0 {
+			t.Fatalf("events = %v", got)
+		}
+	})
+}
+
+func TestOnlyTheSubscribedLabelIsReported(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		e.gmail.Add("t-1", []string{"INBOX"}, time.Time{})
+		labelled := e.gmail.Add("t-2", []string{"INBOX", label}, time.Time{})
+		e.tick(events(1))
+		if got := e.messageIDs(); !slices.Equal(got, []string{labelled}) {
+			t.Fatalf("reported %v", got)
+		}
+	})
+}
+
+func TestLabelAddedLaterReportsOnce(t *testing.T) {
+	each(t, func(e *env) {
+		e.tick(baseline)
+		id := e.gmail.Add("t-1", []string{"INBOX"}, time.Time{})
+		e.tick(events(0))
+		e.gmail.AddLabel(id, label)
+		e.tick(events(1))
+		e.tick(events(0))
+	})
+}
+
+func TestRepliesInOneTickBecomeOneEventPerThread(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		a := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		b := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		c := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		other := e.gmail.Add("thread-b", []string{label}, time.Time{})
+		e.tick(events(2))
+
+		got := e.events()
+		if got[0].ObjectID != "thread-a" || !slices.Equal(got[0].ItemIDs, []string{a, b, c}) ||
+			got[1].ObjectID != "thread-b" || !slices.Equal(got[1].ItemIDs, []string{other}) {
+			t.Fatalf("events = %+v", got)
+		}
+	})
+}
+
+func TestDuplicatePushHintsDoNotNotifyTwice(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		w := e.worker(time.Hour)
+		eventually(t, "baseline", e.hasCursor)
+
+		e.gmail.Add("thread-a", []string{label}, time.Time{})
+		for range 5 {
+			w.Hint()
+		}
+		if _, err := w.TickNow(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+		for range 5 {
+			w.Hint()
+		}
+		if _, err := w.TickNow(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.events(); len(got) != 1 || got[0].ObjectID != "thread-a" {
+			t.Fatalf("events = %+v", got)
+		}
+	})
+}
+
+func TestLaterReplyWakesTheThreadWithoutRepeats(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		first := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		e.tick(events(1))
+		reply := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		e.tick(events(1))
+
+		got := e.events()
+		if !slices.Equal(got[0].ItemIDs, []string{first}) || !slices.Equal(got[1].ItemIDs, []string{reply}) {
+			t.Fatalf("events = %+v", got)
+		}
+		if got[0].ObjectID != got[1].ObjectID || got[0].IdempotencyKey == got[1].IdempotencyKey {
+			t.Fatalf("want same thread, different keys: %+v", got)
+		}
+	})
+}
+
+func TestMissedPushIsCaughtByPeriodicPoll(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.worker(50 * time.Millisecond)
+		eventually(t, "baseline", e.hasCursor)
+
+		// No hint is ever sent for this message.
+		id := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		eventually(t, "catch-up poll", func() bool { return slices.Equal(e.messageIDs(), []string{id}) })
+	})
+}
+
+func TestRestartDoesNotReportOldMail(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		w := e.worker(time.Hour)
+		eventually(t, "baseline", e.hasCursor)
+		id := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		if _, err := w.TickNow(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Stop everything and reopen the database: only SQLite survives a restart.
+		w.Stop()
+		if err := e.db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		e.open()
+		out, err := e.worker(time.Hour).TickNow(e.ctx)
+		if err != nil || out != events(0) {
+			t.Fatalf("tick after restart = %+v, %v", out, err)
+		}
+		if got := e.messageIDs(); !slices.Equal(got, []string{id}) {
+			t.Fatalf("reported %v", got)
+		}
+	})
+}
+
+func TestReplayedHistoryRangeReportsNothing(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		c, _ := e.db.Cursor(e.ctx, e.sub.Identity, e.sub.ID)
+		e.gmail.Add("thread-a", []string{label}, time.Time{})
+		e.gmail.Add("thread-b", []string{label}, time.Time{})
+		e.tick(events(2))
+
+		// A crash before the cursor advanced: the same range is read again.
+		if err := e.db.PutCursor(e.ctx, e.sub, c.Version, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		e.tick(events(0))
+		if got := e.events(); len(got) != 2 {
+			t.Fatalf("events = %+v", got)
+		}
+	})
+}
+
+func TestAllHistoryPagesAreFollowed(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		var ids []string
+		for range 5 {
+			ids = append(ids, e.gmail.Add("", []string{label}, time.Time{}))
+		}
+		e.tick(events(5))
+		if got := e.messageIDs(); !slices.Equal(got, ids) {
+			t.Fatalf("reported %v, want %v", got, ids)
+		}
+	})
+}
+
+func TestExpiredCursorResyncsOnce(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		now := time.Now()
+		e.gmail.Add("t-ancient", []string{label}, now.Add(-30*24*time.Hour))
+		e.tick(baseline)
+		seen := e.gmail.Add("t-seen", []string{label}, time.Time{})
+		e.tick(events(1))
+
+		// Gmail drops our history window while mail keeps arriving.
+		e.gmail.ExpireHistory()
+		var gap []string
+		for _, thread := range []string{"t-gap-1", "t-gap-2", "t-gap-3"} {
+			gap = append(gap, e.gmail.Add(thread, []string{label}, time.Time{}))
+		}
+		e.tick(events(3))
+		if got := e.messageIDs(); !slices.Equal(got, append([]string{seen}, gap...)) {
+			t.Fatalf("reported %v", got)
+		}
+		notices, _ := e.db.Notices(e.ctx)
+		if len(notices) != 1 || notices[0].Kind != "cursor_expired" || notices[0].Subject != "billing" {
+			t.Fatalf("notices = %+v", notices)
+		}
+
+		// The new cursor works and nothing repeats.
+		later := e.gmail.Add("t-later", []string{label}, time.Time{})
+		e.tick(events(1))
+		if got := e.messageIDs(); got[len(got)-1] != later || len(got) != 5 {
+			t.Fatalf("reported %v", got)
+		}
+	})
+}
