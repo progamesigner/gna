@@ -1,0 +1,82 @@
+// Package storetest opens test databases: SQLite always, and PostgreSQL too when
+// GNA_TEST_POSTGRES_URL names a server, each test in a schema of its own.
+package storetest
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/progamesigner/gna/internal/secret"
+	"github.com/progamesigner/gna/internal/store"
+)
+
+var Quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+// Key is a fixed test key, so a reopened database can still be decrypted.
+var Key, _ = secret.Open("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+
+// Backend makes a database location (a DSN) that stays the same on reopen.
+type Backend struct {
+	Name string
+	DSN  func(t *testing.T) string
+}
+
+var schemas atomic.Int64
+
+func Backends() []Backend {
+	b := []Backend{{Name: "sqlite", DSN: func(t *testing.T) string {
+		return filepath.Join(t.TempDir(), "gna.db")
+	}}}
+	base := os.Getenv("GNA_TEST_POSTGRES_URL")
+	if base == "" {
+		return b
+	}
+	return append(b, Backend{Name: "postgres", DSN: func(t *testing.T) string {
+		schema := fmt.Sprintf("gna_test_%d_%d", time.Now().UnixNano(), schemas.Add(1))
+		admin, err := sql.Open("pgx", base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = admin.Exec("DROP SCHEMA " + schema + " CASCADE")
+			_ = admin.Close()
+		})
+		sep := "?"
+		if strings.Contains(base, "?") {
+			sep = "&"
+		}
+		return base + sep + "search_path=" + schema
+	}})
+}
+
+// Open opens dsn with the test key and closes it when the test ends.
+func Open(t *testing.T, dsn string) *store.Store {
+	t.Helper()
+	db, err := store.Open(context.Background(), dsn, Key, Quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// Each runs f once per backend as a subtest.
+func Each(t *testing.T, f func(t *testing.T, dsn string)) {
+	for _, b := range Backends() {
+		t.Run(b.Name, func(t *testing.T) { f(t, b.DSN(t)) })
+	}
+}
