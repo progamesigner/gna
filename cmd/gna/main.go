@@ -1,0 +1,339 @@
+// Command gna watches external accounts for changes and records them as events
+// (Shadow mode), or sends them to Huginn once a sink is set. Its subcommands store
+// OAuth clients, account connectors and sink tokens, encrypted, in the database.
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"golang.org/x/term"
+
+	"github.com/progamesigner/gna/internal/config"
+	"github.com/progamesigner/gna/internal/connector"
+	"github.com/progamesigner/gna/internal/detector"
+	"github.com/progamesigner/gna/internal/gmail"
+	"github.com/progamesigner/gna/internal/huginn"
+	"github.com/progamesigner/gna/internal/oauth"
+	"github.com/progamesigner/gna/internal/secret"
+	"github.com/progamesigner/gna/internal/source"
+	"github.com/progamesigner/gna/internal/store"
+	"github.com/progamesigner/gna/internal/subscription"
+	"github.com/progamesigner/gna/internal/watch"
+)
+
+const usage = `Usage: gna <command>
+
+  serve                                   watch subscriptions (the default)
+  key generate                            print a new GNA_SECRET_KEY
+  google client set --id ID               store the Google OAuth client; reads the secret from stdin
+  connector add google --identity NAME --account EMAIL [--scope gmail.metadata]... [--listen 127.0.0.1:PORT]
+  connector list
+  connector verify [ID]...                check every connector, or the ones named
+  connector remove ID
+  sink set huginn --url URL               store the Huginn sink; reads the trigger token from stdin
+  sink remove huginn                      back to Shadow mode
+
+Environment: GNA_DATABASE_URL (SQLite path or postgres:// URL), GNA_SECRET_KEY, and for
+serve GNA_SUBSCRIPTIONS_IDENTITY, GNA_SUBSCRIPTIONS_DIR, GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL.
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "gna:", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	cmd := strings.Join(args[:min(len(args), 2)], " ")
+	switch {
+	case len(args) == 0 || args[0] == "serve":
+		return serve(ctx)
+	case cmd == "key generate":
+		fmt.Fprintln(out, secret.NewKey())
+		return nil
+	case args[0] == "help" || args[0] == "-h" || args[0] == "--help":
+		fmt.Fprint(out, usage)
+		return nil
+	}
+	app, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer app.db.Close()
+	rest := args[min(len(args), 2):]
+	switch cmd {
+	case "google client":
+		return app.googleClient(ctx, rest, in, out)
+	case "connector add":
+		return app.connectorAdd(ctx, rest, in, out)
+	case "connector list":
+		return app.connectorList(ctx, out)
+	case "connector verify":
+		return app.connectorVerify(ctx, rest, out)
+	case "connector remove":
+		return app.connectorRemove(ctx, rest, out)
+	case "sink set":
+		return app.sinkSet(ctx, rest, in, out)
+	case "sink remove":
+		return app.sinkRemove(ctx, rest, out)
+	}
+	return fmt.Errorf("unknown command %q\n\n%s", strings.Join(args, " "), usage)
+}
+
+type app struct {
+	cfg    config.Config
+	db     *store.Store
+	google *connector.Google
+	log    *slog.Logger
+}
+
+func open(ctx context.Context) (*app, error) {
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	db, err := store.Open(ctx, cfg.DatabaseURL, cfg.Box, log)
+	if err != nil {
+		return nil, err
+	}
+	hc := &http.Client{Timeout: 60 * time.Second}
+	return &app{cfg: cfg, db: db, google: &connector.Google{Store: db, HTTP: hc}, log: log}, nil
+}
+
+func serve(ctx context.Context) error {
+	if err := subscription.ValidateIdentity(os.Getenv("GNA_SUBSCRIPTIONS_IDENTITY")); err != nil {
+		return fmt.Errorf("GNA_SUBSCRIPTIONS_IDENTITY: %w", err)
+	}
+	a, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer a.db.Close()
+	hc := a.google.HTTP
+	gm := &gmail.Source{
+		Client: func(account string) *gmail.Client {
+			tokens := a.google.Tokens(account)
+			return &gmail.Client{BaseURL: "https://gmail.googleapis.com", HTTP: hc,
+				Token: tokens.Token, Invalidate: tokens.Invalidate, Retries: 3}
+		},
+		Store: a.db, ResyncSkew: a.cfg.ResyncSkew, MaxResyncPages: 10,
+	}
+	sources := map[string]source.Source{gm.Name(): gm}
+	filterKeys := map[string]string{}
+	for name, s := range sources {
+		filterKeys[name] = s.FilterKey()
+	}
+	d := &detector.Detector{
+		Sources: sources,
+		Store:   a.db,
+		Sink:    huginn.FromStore(a.db, hc),
+		Log:     a.log,
+	}
+	m := &watch.Manager{
+		Source:     subscription.Directory{Path: a.cfg.SubscriptionsDir, Identity: a.cfg.SubscriptionsIdentity},
+		FilterKeys: filterKeys,
+		Check: func(ctx context.Context, sub subscription.Subscription) error {
+			s := sources[sub.Source]
+			if s.Connector() != connector.KindGoogle {
+				return fmt.Errorf("no connector kind %s", s.Connector())
+			}
+			return a.google.Check(ctx, sub.Identity, sub.Account, s.Scopes())
+		},
+		Store:   a.db,
+		Tick:    d.Tick,
+		Poll:    a.cfg.PollInterval,
+		Backoff: watch.Backoff{Base: a.cfg.BackoffBase, Max: a.cfg.BackoffMax},
+		Log:     a.log,
+	}
+	a.log.Info("gna started", "subscriptions", a.cfg.SubscriptionsDir)
+	m.Run(ctx, a.cfg.ReloadInterval)
+	return nil
+}
+
+func (a *app) googleClient(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	fs := flag.NewFlagSet("google client set", flag.ContinueOnError)
+	id := fs.String("id", "", "OAuth client id")
+	if len(args) == 0 || args[0] != "set" {
+		return errors.New("usage: gna google client set --id ID")
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	secretValue, err := readSecret(in, out, "Client secret: ")
+	if err != nil {
+		return err
+	}
+	if err := a.google.SetClient(ctx, oauth.Client{ID: *id, Secret: secretValue}); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "Stored the Google OAuth client.")
+	return nil
+}
+
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+func (a *app) connectorAdd(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	if len(args) == 0 || args[0] != connector.KindGoogle {
+		return errors.New("usage: gna connector add google --identity NAME --account EMAIL [--scope NAME]...")
+	}
+	fs := flag.NewFlagSet("connector add google", flag.ContinueOnError)
+	identity := fs.String("identity", "", "the identity that owns this connector")
+	account := fs.String("account", "", "the Google account to authorize")
+	listen := fs.String("listen", "127.0.0.1:0", "address for the browser's redirect")
+	var scopes multi
+	fs.Var(&scopes, "scope", "scope to request, e.g. gmail.metadata (repeatable)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if err := subscription.ValidateIdentity(*identity); err != nil {
+		return fmt.Errorf("--identity: %w", err)
+	}
+	if *account == "" {
+		return errors.New("--account is required")
+	}
+	if len(scopes) == 0 {
+		scopes = multi{"gmail.metadata"}
+	}
+	_, err := a.google.Add(ctx, *identity, *account, scopes, *listen, in, out)
+	return err
+}
+
+func (a *app) connectorList(ctx context.Context, out io.Writer) error {
+	cs, err := a.db.Connectors(ctx)
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tIDENTITY\tSTATUS\tVERIFIED\tSCOPES")
+	for _, c := range cs {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", c.ID, c.Identity, c.Status, c.VerifiedAt.Format(time.RFC3339), shortScopes(c.Scopes))
+	}
+	return w.Flush()
+}
+
+func shortScopes(scopes []string) string {
+	var out []string
+	for _, s := range scopes {
+		out = append(out, strings.TrimPrefix(s, "https://www.googleapis.com/auth/"))
+	}
+	return strings.Join(out, " ")
+}
+
+func (a *app) connectorVerify(ctx context.Context, ids []string, out io.Writer) error {
+	if len(ids) == 0 {
+		cs, err := a.db.Connectors(ctx)
+		if err != nil {
+			return err
+		}
+		for _, c := range cs {
+			ids = append(ids, c.ID)
+		}
+	}
+	var failed []error
+	for _, id := range ids {
+		if !strings.HasPrefix(id, connector.KindGoogle+":") {
+			failed = append(failed, fmt.Errorf("%s: unknown connector kind", id))
+			continue
+		}
+		if err := a.google.Verify(ctx, id); err != nil {
+			fmt.Fprintf(out, "FAIL %s: %v\n", id, err)
+			failed = append(failed, err)
+		} else {
+			fmt.Fprintf(out, "ok   %s\n", id)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("%d connector(s) failed verification", len(failed))
+	}
+	return nil
+}
+
+func (a *app) connectorRemove(ctx context.Context, ids []string, out io.Writer) error {
+	if len(ids) != 1 {
+		return errors.New("usage: gna connector remove ID")
+	}
+	if err := a.db.DeleteConnector(ctx, ids[0]); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Removed %s. Revoke Gná's access in the account too: https://myaccount.google.com/permissions\n", ids[0])
+	return nil
+}
+
+func (a *app) sinkSet(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	if len(args) == 0 || args[0] != "huginn" {
+		return errors.New("usage: gna sink set huginn --url URL")
+	}
+	fs := flag.NewFlagSet("sink set huginn", flag.ContinueOnError)
+	base := fs.String("url", "", "Huginn base URL")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(*base, "http://") && !strings.HasPrefix(*base, "https://") {
+		return errors.New("--url must be an http(s) URL")
+	}
+	token, err := readSecret(in, out, "Trigger token: ")
+	if err != nil {
+		return err
+	}
+	if err := a.db.SetCredential(ctx, huginn.CredentialName, huginn.Sink{BaseURL: *base, Token: token}); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "Events now go to Huginn.")
+	return nil
+}
+
+func (a *app) sinkRemove(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) != 1 || args[0] != "huginn" {
+		return errors.New("usage: gna sink remove huginn")
+	}
+	if err := a.db.DeleteCredential(ctx, huginn.CredentialName); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	fmt.Fprintln(out, "Back to Shadow mode: events are recorded, not sent.")
+	return nil
+}
+
+// readSecret reads one line without echo on a terminal, or from piped input.
+func readSecret(in io.Reader, out io.Writer, prompt string) (string, error) {
+	var value string
+	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		fmt.Fprint(out, prompt)
+		raw, err := term.ReadPassword(int(f.Fd()))
+		fmt.Fprintln(out)
+		if err != nil {
+			return "", err
+		}
+		value = string(raw)
+	} else {
+		line, err := bufio.NewReader(in).ReadString('\n')
+		if err != nil && line == "" {
+			return "", errors.New("no secret on stdin")
+		}
+		value = line
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", errors.New("the secret is empty")
+	}
+	return value, nil
+}
