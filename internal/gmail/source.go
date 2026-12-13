@@ -36,6 +36,19 @@ func (*Source) FilterKey() string { return "label" }
 func (*Source) Connector() string { return "google" }
 func (*Source) Scopes() []string  { return []string{ScopeMetadata} }
 
+// Discover lists the account's labels; a label id is a subscription's filter.
+func (s *Source) Discover(ctx context.Context, account string) ([]source.Option, error) {
+	labels, err := s.Client(account).Labels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]source.Option, 0, len(labels))
+	for _, l := range labels {
+		out = append(out, source.Option{Value: l.ID, Name: l.Name, Kind: l.Type})
+	}
+	return out, nil
+}
+
 func (s *Source) Observe(ctx context.Context, sub subscription.Subscription, cursor *store.Cursor) (source.Result, error) {
 	c := s.Client(sub.Account)
 	if cursor == nil {

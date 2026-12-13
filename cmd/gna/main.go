@@ -52,6 +52,7 @@ const usage = `Usage: gna <command>
   subscription enable|disable|archive IDENTITY:SLUG [--if-version N]
   subscription check                      validate active subscriptions and show their sinks
   poll --once --dry-run                   read each subscription once; no cursor moves, nothing is sent
+  mcp                                     serve the MCP tools for agents (GNA_MCP_TOKENS_FILE, GNA_MCP_LISTEN)
   status                                  subscriptions with cursors and event counts, sinks, connectors
   events [--identity NAME] [--subscription SLUG] [--status shadow|pending|delivered] [--limit N]
   notices [--identity NAME] [--limit N]
@@ -97,6 +98,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return app.poll(ctx, args[1:], out)
 	case "status":
 		return app.status(ctx, out)
+	case "mcp":
+		return app.mcp(ctx, out)
 	case "events":
 		return app.events(ctx, args[1:], out)
 	case "notices":

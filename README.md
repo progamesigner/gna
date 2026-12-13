@@ -130,6 +130,49 @@ singular table names, an `id` identity key, business keys as named unique
 constraints, `timestamptz` and `jsonb` columns (text with checks in SQLite), and a
 CHECK on every status column.
 
+### MCP for agents
+
+`gna mcp` serves the same subscription management to agents over MCP (streamable
+HTTP at `/mcp`, a probe at `/healthz`). It is meant to sit behind Huginn's scoped
+MCP proxy:
+
+| Tool | Does |
+| --- | --- |
+| `list_sources` | kinds Gná can watch and what their filter means |
+| `list_connectors` | the identity's accounts, without tokens |
+| `discover_source` | an account's filter values, e.g. Gmail label ids |
+| `list_subscriptions`, `get_subscription` | read subscriptions and their `version` |
+| `create_subscription` | add one, marked `managed_by: mcp` |
+| `update_subscription`, `set_subscription_status` | change one; needs the `version` read |
+| `list_events`, `list_notices` | what the identity's subscriptions recorded |
+
+Every tool takes an `identity` and sees only that identity's rows. Huginn sets it
+with `inject` or `bind`, so the agent never chooses it. Gná also checks it
+against the caller's bearer token. `GNA_MCP_TOKENS_FILE` grants each token its
+identities, or `*` for all. There is no unauthenticated mode.
+
+```json
+{"tokens": [{"token": "at least 32 random characters", "identities": ["personal"]}]}
+```
+
+```yaml
+# huginn.yaml
+mcp_servers:
+  gna:
+    transport: http
+    url: http://gna-mcp.default.svc.cluster.local:8080/mcp
+    auth:
+      value_from:
+        env: GNA_MCP_TOKEN
+# in an agent
+    mcp:
+    - server: gna
+      inject:
+        identity: personal   # or bind: {identity: handle} for each person's own
+```
+
+`GNA_MCP_LISTEN` sets the address (default `:8080`).
+
 Run the tests with `go test ./...`. They use a fake Google server and a fake
 Huginn; nothing calls Google or a real Huginn. Store and detection tests run on
 SQLite, and on PostgreSQL too when `GNA_TEST_POSTGRES_URL` names a server.

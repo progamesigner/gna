@@ -31,3 +31,15 @@ type Source interface {
 	// it never relies on a notification's content.
 	Observe(ctx context.Context, sub subscription.Subscription, cursor *store.Cursor) (Result, error)
 }
+
+// Option is one value a subscription's filter can take, e.g. a Gmail label.
+type Option struct {
+	Value string `json:"value"`
+	Name  string `json:"name"`
+	Kind  string `json:"kind"`
+}
+
+// Discoverer is a Source that can list the filter values an account offers.
+type Discoverer interface {
+	Discover(ctx context.Context, account string) ([]Option, error)
+}
