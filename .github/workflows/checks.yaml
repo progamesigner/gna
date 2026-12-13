@@ -1,0 +1,70 @@
+name: Checks
+
+on:
+  merge_group:
+  pull_request:
+  push:
+    branches:
+    - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+        - linux/amd64
+        - linux/arm64
+        - darwin/amd64
+        - darwin/arm64
+        - windows/amd64
+        - windows/arm64
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 0
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+    - run: echo "GOOS=${TARGET%/*}" >> "$GITHUB_ENV" && echo "GOARCH=${TARGET#*/}" >> "$GITHUB_ENV"
+      env:
+        TARGET: ${{ matrix.target }}
+    - run: go build -trimpath -o /dev/null ./cmd/gna
+    - run: go vet ./...
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: gna
+          POSTGRES_PASSWORD: test
+        ports:
+        - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d gna"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      GNA_TEST_POSTGRES_URL: postgres://postgres:test@localhost:5432/gna?sslmode=disable
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+    - run: test -z "$(gofmt -l cmd internal)"
+    - run: go test -race ./...
+    - run: docker build -t gna:test .
+    - run: |
+        export GNA_SECRET_KEY="$(docker run --rm gna:test key generate)"
+        for cmd in "connector list" "subscription list" status; do
+          docker run --rm --tmpfs /data:uid=65532,gid=65532 -e GNA_SECRET_KEY gna:test $cmd
+        done

@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+    - v[0-9]+.[0-9]+.[0-9]+
+    - v[0-9]+.[0-9]+.[0-9]+-*
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+    - run: |
+        [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+    - run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+  build:
+    needs: verify
+    strategy:
+      matrix:
+        target:
+        - linux/amd64
+        - linux/arm64
+        - darwin/amd64
+        - darwin/arm64
+        - windows/amd64
+        - windows/arm64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CGO_ENABLED: 0
+      TAG: ${{ github.ref_name }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+        cache: false
+    - run: echo "GOOS=${TARGET%/*}" >> "$GITHUB_ENV" && echo "GOARCH=${TARGET#*/}" >> "$GITHUB_ENV"
+      env:
+        TARGET: ${{ matrix.target }}
+    - run: go build -trimpath -ldflags "-s -w" -o "dist/gna_${TAG}_${GOOS}_${GOARCH}$(go env GOEXE)" ./cmd/gna
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: gna-${{ env.GOOS }}-${{ env.GOARCH }}
+        path: dist/*
+        if-no-files-found: error
+
+  publish:
+    needs: build
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    uses: ./.github/workflows/publish.yaml
+
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        path: dist
+        merge-multiple: true
+    - run: cd dist && sha256sum gna_* > SHA256SUMS
+    - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-checksums: dist/SHA256SUMS
+    - run: gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
