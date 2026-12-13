@@ -1,22 +1,23 @@
-// Package gmail is a thin client for the Gmail REST calls M0 needs. Everything works
-// with the gmail.metadata scope, which rejects the q search parameter, so filtering is
-// by label only.
+// Package gmail reads Gmail metadata using the Google API client.
 package gmail
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"slices"
+	"strconv"
+	"strings"
 	"time"
+
+	"golang.org/x/oauth2"
+	api "google.golang.org/api/gmail/v1"
+	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
 )
 
 var (
-	// ErrHistoryExpired means the stored historyId fell out of Gmail's history window.
 	ErrHistoryExpired = errors.New("gmail: history cursor expired")
 	ErrNotFound       = errors.New("gmail: not found")
 )
@@ -33,193 +34,131 @@ type Client struct {
 	HTTP       *http.Client
 	Token      func(context.Context) (string, error)
 	Invalidate func()
-	// Retries after the first attempt for rate limits, 5xx and transport errors.
-	Retries int
-	Delay   func(attempt int) time.Duration
+	Retries    int
+	Delay      func(int) time.Duration
 }
 
-type Message struct {
-	ID           string   `json:"id"`
-	ThreadID     string   `json:"threadId"`
-	LabelIDs     []string `json:"labelIds"`
-	InternalDate string   `json:"internalDate"`
-}
-
-type History struct {
-	ID            string `json:"id"`
-	MessagesAdded []struct {
-		Message Message `json:"message"`
-	} `json:"messagesAdded"`
-	LabelsAdded []struct {
-		Message  Message  `json:"message"`
-		LabelIDs []string `json:"labelIds"`
-	} `json:"labelsAdded"`
-}
-
-// Profile returns the mailbox's current historyId.
-func (c *Client) Profile(ctx context.Context) (string, error) {
-	var body struct {
-		HistoryID string `json:"historyId"`
-	}
-	return body.HistoryID, c.get(ctx, "/profile", nil, &body)
-}
-
-// History lists every record after start that touches label, following all pages, and
-// returns the mailbox historyId to store as the next cursor.
-func (c *Client) History(ctx context.Context, start, label string) ([]History, string, error) {
-	q := url.Values{
-		"startHistoryId": {start},
-		"labelId":        {label},
-		"historyTypes":   {"messageAdded", "labelAdded"},
-		"maxResults":     {"500"},
-	}
-	var all []History
-	for {
-		var body struct {
-			History       []History `json:"history"`
-			HistoryID     string    `json:"historyId"`
-			NextPageToken string    `json:"nextPageToken"`
-		}
-		if err := c.get(ctx, "/history", q, &body); err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return nil, "", ErrHistoryExpired
-			}
-			return nil, "", err
-		}
-		all = append(all, body.History...)
-		if body.NextPageToken == "" {
-			return all, body.HistoryID, nil
-		}
-		q.Set("pageToken", body.NextPageToken)
-	}
-}
-
-// Messages returns one page of messages carrying label, newest first (ids only).
-func (c *Client) Messages(ctx context.Context, label, pageToken string) ([]Message, string, error) {
-	q := url.Values{"labelIds": {label}, "maxResults": {"100"}}
-	if pageToken != "" {
-		q.Set("pageToken", pageToken)
-	}
-	var body struct {
-		Messages      []Message `json:"messages"`
-		NextPageToken string    `json:"nextPageToken"`
-	}
-	err := c.get(ctx, "/messages", q, &body)
-	return body.Messages, body.NextPageToken, err
-}
-
-// Message returns one message's metadata (ids, labels, internalDate), never its body.
-func (c *Client) Message(ctx context.Context, id string) (Message, error) {
-	var m Message
-	return m, c.get(ctx, "/messages/"+url.PathEscape(id), url.Values{"format": {"metadata"}}, &m)
-}
-
-func (c *Client) get(ctx context.Context, path string, q url.Values, out any) error {
-	u := c.BaseURL + "/gmail/v1/users/me" + path
-	if len(q) > 0 {
-		u += "?" + q.Encode()
-	}
+func request[T any](ctx context.Context, c *Client, do func(*api.Service) (T, error)) (T, error) {
+	var zero T
 	reauthed := false
 	for attempt := 0; ; attempt++ {
-		err := c.once(ctx, u, out)
-		var he *HTTPError
-		switch {
-		case err == nil, errors.Is(err, ErrNotFound), ctx.Err() != nil:
-			return err
-		case errors.As(err, &he) && he.Status == http.StatusUnauthorized && !reauthed:
-			reauthed = true
-			c.Invalidate()
-			attempt--
-			continue
-		case !retryable(err) || attempt >= c.Retries:
-			return err
+		token, err := c.Token(ctx)
+		if err != nil {
+			return zero, err
+		}
+		var hc http.Client
+		if c.HTTP != nil {
+			hc = *c.HTTP
+		}
+		hc.Transport = &oauth2.Transport{Base: hc.Transport, Source: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})}
+		opts := []option.ClientOption{option.WithHTTPClient(&hc)}
+		if c.BaseURL != "" {
+			opts = append(opts, option.WithEndpoint(strings.TrimRight(c.BaseURL, "/")+"/"))
+		}
+		svc, err := api.NewService(ctx, opts...)
+		if err != nil {
+			return zero, err
+		}
+		result, err := do(svc)
+		if err == nil {
+			return result, nil
+		}
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		var ge *googleapi.Error
+		var transport *url.Error
+		if errors.As(err, &ge) {
+			reason := ""
+			if len(ge.Errors) > 0 {
+				reason = ge.Errors[0].Reason
+			}
+			err = &HTTPError{Status: ge.Code, Reason: reason}
+			switch ge.Code {
+			case 404:
+				return zero, ErrNotFound
+			case 401:
+				if reauthed || c.Invalidate == nil {
+					return zero, err
+				}
+				c.Invalidate()
+				reauthed = true
+				attempt--
+				continue
+			case 403:
+				if reason != "rateLimitExceeded" && reason != "userRateLimitExceeded" {
+					return zero, err
+				}
+			case 408, 429, 500, 502, 503, 504:
+			default:
+				return zero, err
+			}
+		} else if !errors.As(err, &transport) {
+			return zero, err
+		}
+		if attempt >= c.Retries {
+			return zero, err
+		}
+		delay := time.Duration(500<<attempt) * time.Millisecond
+		if c.Delay != nil {
+			delay = c.Delay(attempt)
 		}
 		select {
-		case <-time.After(c.delay(attempt)):
 		case <-ctx.Done():
-			return ctx.Err()
+			return zero, ctx.Err()
+		case <-time.After(delay):
 		}
 	}
 }
 
-func (c *Client) delay(attempt int) time.Duration {
-	if c.Delay != nil {
-		return c.Delay(attempt)
+func (c *Client) Profile(ctx context.Context) (string, error) {
+	p, err := request(ctx, c, func(s *api.Service) (*api.Profile, error) { return s.Users.GetProfile("me").Context(ctx).Do() })
+	if err != nil {
+		return "", err
 	}
-	return time.Duration(500<<attempt) * time.Millisecond
+	return strconv.FormatUint(p.HistoryId, 10), nil
 }
 
-func (c *Client) once(ctx context.Context, u string, out any) error {
-	token, err := c.Token(ctx)
+func (c *Client) History(ctx context.Context, start, label string) ([]*api.History, string, error) {
+	id, err := strconv.ParseUint(start, 10, 64)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return err
+	var all []*api.History
+	page := ""
+	for {
+		r, err := request(ctx, c, func(s *api.Service) (*api.ListHistoryResponse, error) {
+			return s.Users.History.List("me").StartHistoryId(id).LabelId(label).HistoryTypes("messageAdded", "labelAdded").MaxResults(500).PageToken(page).Context(ctx).Do()
+		})
+		if errors.Is(err, ErrNotFound) {
+			return nil, "", ErrHistoryExpired
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		all = append(all, r.History...)
+		page = r.NextPageToken
+		if page == "" {
+			if r.HistoryId == 0 {
+				return all, start, nil
+			}
+			return all, strconv.FormatUint(r.HistoryId, 10), nil
+		}
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	client := c.HTTP
-	if client == nil {
-		client = http.DefaultClient
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		return &transportError{err}
-	}
-	defer res.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 32<<20))
-	if err != nil {
-		return &transportError{err}
-	}
-	switch res.StatusCode {
-	case http.StatusOK:
-		return json.Unmarshal(raw, out)
-	case http.StatusNotFound:
-		return ErrNotFound
-	}
-	return &HTTPError{Status: res.StatusCode, Reason: reason(raw)}
 }
 
-type transportError struct{ error }
-
-func (e *transportError) Unwrap() error { return e.error }
-
-var rateLimitReasons = []string{"rateLimitExceeded", "userRateLimitExceeded"}
-
-// Gmail reports per-user rate limits as 403 with a reason; other 403s are final.
-func retryable(err error) bool {
-	var te *transportError
-	if errors.As(err, &te) {
-		return true
+func (c *Client) Messages(ctx context.Context, label, page string) ([]*api.Message, string, error) {
+	r, err := request(ctx, c, func(s *api.Service) (*api.ListMessagesResponse, error) {
+		return s.Users.Messages.List("me").LabelIds(label).MaxResults(100).PageToken(page).Context(ctx).Do()
+	})
+	if err != nil {
+		return nil, "", err
 	}
-	var he *HTTPError
-	if !errors.As(err, &he) {
-		return false
-	}
-	switch he.Status {
-	case 403:
-		return slices.Contains(rateLimitReasons, he.Reason)
-	case 408, 429, 500, 502, 503, 504:
-		return true
-	}
-	return false
+	return r.Messages, r.NextPageToken, nil
 }
 
-func reason(raw []byte) string {
-	var body struct {
-		Error struct {
-			Status string `json:"status"`
-			Errors []struct {
-				Reason string `json:"reason"`
-			} `json:"errors"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(raw, &body) != nil {
-		return ""
-	}
-	if len(body.Error.Errors) > 0 {
-		return body.Error.Errors[0].Reason
-	}
-	return body.Error.Status
+func (c *Client) Message(ctx context.Context, id string) (*api.Message, error) {
+	return request(ctx, c, func(s *api.Service) (*api.Message, error) {
+		return s.Users.Messages.Get("me", id).Format("metadata").Fields("id,threadId,labelIds,internalDate").Context(ctx).Do()
+	})
 }

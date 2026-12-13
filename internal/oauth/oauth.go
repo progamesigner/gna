@@ -4,14 +4,14 @@ package oauth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 // Refresh this long before the stated expiry.
@@ -64,64 +64,37 @@ func IsRevoked(err error) bool {
 
 // Exchange trades an authorization code (with its PKCE verifier) for tokens.
 func Exchange(ctx context.Context, hc *http.Client, tokenURL string, c Client, code, verifier, redirectURI string) (Token, error) {
-	return post(ctx, hc, tokenURL, url.Values{
-		"grant_type":    {"authorization_code"},
-		"client_id":     {c.ID},
-		"client_secret": {c.Secret},
-		"code":          {code},
-		"code_verifier": {verifier},
-		"redirect_uri":  {redirectURI},
-	})
+	cfg := config(c, tokenURL)
+	cfg.RedirectURL = redirectURI
+	return convert(cfg.Exchange(withHTTP(ctx, hc), code, oauth2.VerifierOption(verifier)))
 }
 
-// Refresh trades a refresh token for a new access token.
 func Refresh(ctx context.Context, hc *http.Client, tokenURL string, c Client, g Grant) (Token, error) {
-	return post(ctx, hc, tokenURL, url.Values{
-		"grant_type":    {"refresh_token"},
-		"client_id":     {c.ID},
-		"client_secret": {c.Secret},
-		"refresh_token": {g.RefreshToken},
-	})
+	cfg := config(c, tokenURL)
+	return convert(cfg.TokenSource(withHTTP(ctx, hc), &oauth2.Token{RefreshToken: g.RefreshToken}).Token())
 }
 
-func post(ctx context.Context, hc *http.Client, tokenURL string, form url.Values) (Token, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return Token{}, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+func config(c Client, tokenURL string) oauth2.Config {
+	return oauth2.Config{ClientID: c.ID, ClientSecret: c.Secret, Endpoint: oauth2.Endpoint{TokenURL: tokenURL, AuthStyle: oauth2.AuthStyleInParams}}
+}
+
+func withHTTP(ctx context.Context, hc *http.Client) context.Context {
 	if hc == nil {
 		hc = &http.Client{Timeout: 30 * time.Second}
 	}
-	res, err := hc.Do(req)
+	return context.WithValue(ctx, oauth2.HTTPClient, hc)
+}
+
+func convert(t *oauth2.Token, err error) (Token, error) {
 	if err != nil {
-		return Token{}, fmt.Errorf("oauth: %w", err)
-	}
-	defer res.Body.Close()
-	var body struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int    `json:"expires_in"`
-		Scope        string `json:"scope"`
-		Error        string `json:"error"`
-	}
-	_ = json.NewDecoder(res.Body).Decode(&body)
-	if res.StatusCode != http.StatusOK || body.AccessToken == "" {
-		code := body.Error
-		if code == "" {
-			code = "unknown"
+		var e *oauth2.RetrieveError
+		if errors.As(err, &e) {
+			return Token{}, &Error{Status: e.Response.StatusCode, Code: e.ErrorCode}
 		}
-		return Token{}, &Error{Status: res.StatusCode, Code: code}
+		return Token{}, err
 	}
-	if body.ExpiresIn <= 0 {
-		body.ExpiresIn = 3600
-	}
-	return Token{
-		Access:       body.AccessToken,
-		RefreshToken: body.RefreshToken,
-		Expiry:       time.Now().Add(time.Duration(body.ExpiresIn) * time.Second),
-		Scopes:       strings.Fields(body.Scope),
-	}, nil
+	scope, _ := t.Extra("scope").(string)
+	return Token{Access: t.AccessToken, RefreshToken: t.RefreshToken, Expiry: t.Expiry, Scopes: strings.Fields(scope)}, nil
 }
 
 // Source caches one account's access token. Load reads the client and grant on every

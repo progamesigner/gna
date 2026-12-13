@@ -5,8 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"time"
+
+	api "google.golang.org/api/gmail/v1"
 
 	"github.com/progamesigner/gna/internal/source"
 	"github.com/progamesigner/gna/internal/store"
@@ -15,7 +16,7 @@ import (
 
 // ScopeMetadata reads ids, labels and headers but no bodies, and rejects `q` searches,
 // so subscriptions filter by label.
-const ScopeMetadata = "https://www.googleapis.com/auth/gmail.metadata"
+const ScopeMetadata = api.GmailMetadataScope
 
 // Source watches one label of one Gmail account through users.history.list, with the
 // historyId as the version. Items are messages; objects are threads.
@@ -55,17 +56,17 @@ func (s *Source) Observe(ctx context.Context, sub subscription.Subscription, cur
 	return source.Result{Version: version, Changes: changes(records, sub.Filter)}, nil
 }
 
-func changes(records []History, label string) []store.Change {
+func changes(records []*api.History, label string) []store.Change {
 	var out []store.Change
 	for _, r := range records {
 		for _, a := range r.MessagesAdded {
-			if slices.Contains(a.Message.LabelIDs, label) {
-				out = append(out, store.Change{Item: a.Message.ID, Object: a.Message.ThreadID})
+			if slices.Contains(a.Message.LabelIds, label) {
+				out = append(out, store.Change{Item: a.Message.Id, Object: a.Message.ThreadId})
 			}
 		}
 		for _, a := range r.LabelsAdded {
-			if slices.Contains(a.LabelIDs, label) {
-				out = append(out, store.Change{Item: a.Message.ID, Object: a.Message.ThreadID})
+			if slices.Contains(a.LabelIds, label) {
+				out = append(out, store.Change{Item: a.Message.Id, Object: a.Message.ThreadId})
 			}
 		}
 	}
@@ -94,25 +95,24 @@ scan:
 			return source.Result{}, err
 		}
 		for _, m := range msgs {
-			reported, err := s.Store.Reported(ctx, sub.Identity, sub.ID, m.ID)
+			reported, err := s.Store.Reported(ctx, sub.Identity, sub.ID, m.Id)
 			if err != nil {
 				return source.Result{}, err
 			}
 			if reported {
 				continue
 			}
-			meta, err := c.Message(ctx, m.ID)
+			meta, err := c.Message(ctx, m.Id)
 			if err != nil {
 				return source.Result{}, err
 			}
-			date, err := strconv.ParseInt(meta.InternalDate, 10, 64)
-			if err != nil {
-				return source.Result{}, fmt.Errorf("message %s: bad internalDate %q", m.ID, meta.InternalDate)
+			if meta.InternalDate == 0 {
+				return source.Result{}, fmt.Errorf("message %s: missing internalDate", m.Id)
 			}
-			if date < since {
+			if meta.InternalDate < since {
 				break scan
 			}
-			found = append(found, store.Change{Item: m.ID, Object: meta.ThreadID})
+			found = append(found, store.Change{Item: m.Id, Object: meta.ThreadId})
 		}
 		if next == "" {
 			break
