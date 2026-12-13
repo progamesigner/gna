@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -88,8 +89,8 @@ func (g *Google) client(ctx context.Context) (oauth.Client, error) {
 
 // Add runs the consent flow for account and stores the connector once the grant is
 // checked: exactly the requested scopes, for that very account. The browser returns
-// to a loopback listener; when Gná runs elsewhere (e.g. in a pod), paste the address
-// the browser ends on into in instead.
+// to a loopback listener; when Gná runs elsewhere (e.g. in a pod), either forward the
+// listener's port or paste the address the browser ends on into in.
 func (g *Google) Add(ctx context.Context, identity, account string, scopes []string, listen string, in io.Reader, out io.Writer) (store.Connector, error) {
 	if err := subscription.ValidateIdentity(identity); err != nil {
 		return store.Connector{}, err
@@ -117,7 +118,7 @@ func (g *Google) Add(ctx context.Context, identity, account string, scopes []str
 		return store.Connector{}, err
 	}
 	defer ln.Close()
-	redirect := "http://" + ln.Addr().String() + "/"
+	redirect := redirectURL(ln.Addr().(*net.TCPAddr))
 	verifier, state := random(), random()
 	challenge := sha256.Sum256([]byte(verifier))
 
@@ -133,8 +134,20 @@ func (g *Google) Add(ctx context.Context, identity, account string, scopes []str
 		"code_challenge":        {base64.RawURLEncoding.EncodeToString(challenge[:])},
 		"code_challenge_method": {"S256"},
 	}
-	fmt.Fprintf(out, "Open this address and sign in as %s:\n\n%s\n\n", account, g.authURL()+"?"+q.Encode())
-	fmt.Fprintf(out, "Waiting for the browser to return to %s.\nIf it cannot reach this machine, paste the address it ends on here: ", redirect)
+	fmt.Fprintf(out, "Open this address in any browser and sign in as %s:\n\n%s\n\n", account, g.authURL()+"?"+q.Encode())
+	fmt.Fprintf(out, "After consent the browser goes to %s\n", redirect)
+	fmt.Fprintln(out, "- If gna runs on the browser's machine, it continues by itself.")
+	fmt.Fprintln(out, "- If gna runs elsewhere (a pod, over SSH), that page will not load: copy the whole")
+	fmt.Fprintln(out, "  address from the browser's address bar and paste it below. It works only once.")
+	port := ln.Addr().(*net.TCPAddr).Port
+	if listen == "" || strings.HasSuffix(listen, ":0") {
+		fmt.Fprintln(out, "- To skip pasting, run again with --listen 127.0.0.1:8085 and forward that port,")
+		fmt.Fprintln(out, "  e.g. kubectl port-forward POD 8085:8085 or ssh -L 8085:127.0.0.1:8085 HOST.")
+	} else {
+		fmt.Fprintf(out, "- Or forward port %d to the browser's machine,\n", port)
+		fmt.Fprintf(out, "  e.g. kubectl port-forward POD %d:%d or ssh -L %d:127.0.0.1:%d HOST.\n", port, port, port, port)
+	}
+	fmt.Fprint(out, "Waiting for the browser or a pasted address: ")
 
 	code, err := waitForCode(ctx, ln, in, state)
 	if err != nil {
@@ -301,6 +314,30 @@ func (g *Google) Check(ctx context.Context, identity, account string, scopes []s
 	return nil
 }
 
+// redirectURL is the loopback address Google sends the browser back to. A listener on
+// every interface (0.0.0.0, ::) still gets 127.0.0.1: Google accepts only loopback.
+func redirectURL(addr *net.TCPAddr) string {
+	host := addr.IP.String()
+	if addr.IP.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(addr.Port)) + "/"
+}
+
+// pastedQuery reads the redirect's query from what a person pasted: the whole address,
+// or only its query, with or without the leading "?" and surrounding quotes.
+func pastedQuery(line string) (url.Values, error) {
+	line = strings.Trim(strings.TrimSpace(line), `"'`)
+	if !strings.Contains(line, "://") {
+		return url.ParseQuery(strings.TrimPrefix(line, "?"))
+	}
+	u, err := url.Parse(line)
+	if err != nil {
+		return nil, err
+	}
+	return u.Query(), nil
+}
+
 func random() string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
@@ -358,12 +395,12 @@ func waitForCode(ctx context.Context, ln net.Listener, in io.Reader, state strin
 				done <- result{err: errors.New("empty input")}
 				return
 			}
-			u, err := url.Parse(line)
+			q, err := pastedQuery(line)
 			if err != nil {
 				done <- result{err: fmt.Errorf("cannot parse the pasted address: %w", err)}
 				return
 			}
-			done <- parse(u.Query())
+			done <- parse(q)
 		}()
 	}
 	select {

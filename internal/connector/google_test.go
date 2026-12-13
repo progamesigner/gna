@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -44,6 +45,9 @@ type fixture struct {
 	g  *fakegmail.Server
 	db *store.Store
 	c  *connector.Google
+	// listen and out are the flag and the screen of the last add.
+	listen string
+	out    *syncBuffer
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -60,13 +64,14 @@ func newFixture(t *testing.T) *fixture {
 // add runs the consent flow; answer gets the consent address and plays the browser.
 func (f *fixture) add(in io.Reader, answer func(auth *url.URL)) (store.Connector, error) {
 	out := &syncBuffer{}
+	f.out = out
 	type result struct {
 		c   store.Connector
 		err error
 	}
 	done := make(chan result, 1)
 	go func() {
-		c, err := f.c.Add(f.t.Context(), "personal", account, []string{"gmail.metadata"}, "", in, out)
+		c, err := f.c.Add(f.t.Context(), "personal", account, []string{"gmail.metadata"}, f.listen, in, out)
 		done <- result{c, err}
 	}()
 	deadline := time.Now().Add(3 * time.Second)
@@ -127,6 +132,43 @@ func TestAddAcceptsAPastedRedirect(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// From a pod, people paste what the address bar shows; often only the query survives.
+func TestAddAcceptsAPastedQuery(t *testing.T) {
+	for name, format := range map[string]string{
+		"query":        "state=%s&code=good-code\n",
+		"quoted query": "'?state=%s&code=good-code'\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			r, w := io.Pipe()
+			_, err := f.add(r, func(auth *url.URL) {
+				go fmt.Fprintf(w, format, url.QueryEscape(auth.Query().Get("state")))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A listener on every interface still sends Google a loopback redirect, and the
+// instructions name the port to forward.
+func TestAddOnAllInterfacesRedirectsToLoopback(t *testing.T) {
+	f := newFixture(t)
+	f.listen = "0.0.0.0:0"
+	var redirect string
+	_, err := f.add(nil, func(auth *url.URL) {
+		redirect = auth.Query().Get("redirect_uri")
+		f.browser("good-code")(auth)
+	})
+	if err != nil || !strings.HasPrefix(redirect, "http://127.0.0.1:") {
+		t.Fatalf("redirect %s, %v", redirect, err)
+	}
+	if !strings.Contains(f.out.String(), "kubectl port-forward") {
+		t.Fatalf("no port-forward hint in %q", f.out.String())
 	}
 }
 

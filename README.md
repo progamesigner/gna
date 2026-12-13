@@ -50,9 +50,20 @@ gna sink set huginn --identity personal --trigger gmail-billing \
 gna serve
 ```
 
-`connector add` prints a Google consent address. The browser returns to a
-loopback listener; when Gná runs in a pod, paste the address the browser ends
-on instead. Gná keeps a grant only if it is for that very account and carries
+`connector add` prints a Google consent address. After consent the browser
+returns to a loopback listener. When Gná runs elsewhere, such as in a pod or
+over SSH, there are two ways to finish:
+
+- Paste. Run it with a terminal (`kubectl exec -it POD -- /gna connector add …`).
+  The browser's last page will not load. Copy the whole address from its
+  address bar and paste it into the terminal. Only the query part is needed.
+- Forward the port. Choose a fixed port with `--listen 127.0.0.1:8085`, then
+  forward it with `kubectl port-forward POD 8085:8085` or
+  `ssh -L 8085:127.0.0.1:8085 HOST`. The browser then reaches Gná directly.
+
+A listener on `0.0.0.0` still sends Google a `127.0.0.1` redirect, because
+Google accepts only loopback redirects for this kind of client. Gná keeps a
+grant only if it is for that very account and carries
 exactly the requested scopes. A connector Google stops accepting is marked
 revoked. Its subscriptions pause and keep their cursor, and they catch up after
 `connector add` runs again.
