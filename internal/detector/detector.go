@@ -47,12 +47,9 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	}
 	d.deliverPending(ctx, sinks, sub)
 
-	cursor, err := d.Store.Cursor(ctx, sub.ID)
+	cursor, err := d.cursor(ctx, sub)
 	if err != nil {
 		return Outcome{}, err
-	}
-	if !cursor.Matches(sub) {
-		cursor = nil
 	}
 	res, err := src.Observe(ctx, sub, cursor)
 	if err != nil {
@@ -61,11 +58,7 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	if res.Baseline {
 		return Outcome{Baseline: true}, d.Store.PutCursor(ctx, sub, res.Version, time.Now())
 	}
-	status := store.StatusShadow
-	if sink != nil {
-		status = store.StatusPending
-	}
-	events, err := d.Store.Record(ctx, sub, res.Changes, res.Version, time.Now(), status)
+	events, err := d.Store.Record(ctx, sub, res.Changes, res.Version, time.Now(), status(sink))
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -77,6 +70,53 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	}
 	d.deliverPending(ctx, sinks, sub)
 	return Outcome{Events: len(events)}, nil
+}
+
+// Preview is what one tick would do, without moving the cursor or sending anything.
+type Preview struct {
+	Baseline bool
+	Position string
+	// Events would be recorded with status shadow, or pending when their pair has a sink.
+	Events []store.Event
+}
+
+// DryRun reads the source like Tick and returns the events it would record. The
+// cursor, the reported items, the events and the sink are left alone.
+func (d *Detector) DryRun(ctx context.Context, sub subscription.Subscription) (Preview, error) {
+	src, ok := d.Sources[sub.Source]
+	if !ok {
+		return Preview{}, fmt.Errorf("unknown source %s", sub.Source)
+	}
+	sink, err := d.sinks()(ctx, sub.Identity, sub.Trigger)
+	if err != nil {
+		return Preview{}, fmt.Errorf("load sink: %w", err)
+	}
+	cursor, err := d.cursor(ctx, sub)
+	if err != nil {
+		return Preview{}, err
+	}
+	res, err := src.Observe(ctx, sub, cursor)
+	if err != nil || res.Baseline {
+		return Preview{Baseline: res.Baseline, Position: res.Version}, err
+	}
+	events, err := d.Store.Preview(ctx, sub, res.Changes, res.Version, status(sink))
+	return Preview{Position: res.Version, Events: events}, err
+}
+
+// cursor returns the subscription's cursor, or nil when there is none for its current spec.
+func (d *Detector) cursor(ctx context.Context, sub subscription.Subscription) (*store.Cursor, error) {
+	cursor, err := d.Store.Cursor(ctx, sub.ID)
+	if err != nil || !cursor.Matches(sub) {
+		return nil, err
+	}
+	return cursor, nil
+}
+
+func status(sink Sink) string {
+	if sink == nil {
+		return store.StatusShadow
+	}
+	return store.StatusPending
 }
 
 type sinkFunc func(ctx context.Context, identity, trigger string) (Sink, error)

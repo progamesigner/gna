@@ -47,6 +47,8 @@ const usage = `Usage: gna <command>
   subscription list [--identity NAME] [--all]
   subscription update IDENTITY:SLUG [--account EMAIL] [--label LABEL] [--trigger NAME] [--if-version N]
   subscription enable|disable|archive IDENTITY:SLUG [--if-version N]
+  subscription check                      validate active subscriptions and show their sinks
+  poll --once --dry-run                   read each subscription once; no cursor moves, nothing is sent
   sink set huginn --identity NAME --trigger NAME --url URL
                                           send that identity's events for that trigger to Huginn;
                                           reads the trigger token from stdin
@@ -84,6 +86,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return err
 	}
 	defer app.db.Close()
+	if args[0] == "poll" {
+		return app.poll(ctx, args[1:], out)
+	}
 	rest := args[min(len(args), 2):]
 	switch cmd {
 	case "google client":
@@ -102,6 +107,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return app.subscriptionList(ctx, rest, out)
 	case "subscription update":
 		return app.subscriptionUpdate(ctx, rest, out)
+	case "subscription check":
+		return app.subscriptionCheck(ctx, out)
 	case "subscription enable", "subscription disable", "subscription archive":
 		return app.subscriptionSetStatus(ctx, args[1], rest, out)
 	case "sink set":

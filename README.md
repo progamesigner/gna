@@ -89,6 +89,16 @@ gna subscription enable personal:billing       # takes a fresh baseline
 gna subscription archive personal:billing      # final; keeps its events, frees the slug
 ```
 
+Before `serve`, or after a change, check what it would do:
+
+```sh
+gna subscription check       # each active subscription: ok with its sink or Shadow mode, or why it would pause
+gna poll --once --dry-run    # reads each one once and lists the events a tick would record
+```
+
+Neither moves a cursor, records an event or calls a sink. A subscription without
+a cursor reports the position `serve` would take as its baseline.
+
 Every change bumps the subscription's `version`. With `--if-version`, a change
 fails if someone else changed the subscription first. Changing the label,
 account or source spec starts a fresh baseline on the next tick. An active

@@ -259,44 +259,13 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var objects []string
-	byObject := map[string][]string{}
-	seen := map[string]bool{}
-	for _, c := range changes {
-		if seen[c.Item] {
-			continue
-		}
-		seen[c.Item] = true
-		done, err := s.reported(ctx, tx, sub.ID, c.Item)
-		if err != nil {
-			return nil, err
-		}
-		if done {
-			continue
-		}
-		if _, ok := byObject[c.Object]; !ok {
-			objects = append(objects, c.Object)
-		}
-		byObject[c.Object] = append(byObject[c.Object], c.Item)
+	events, err := s.plan(ctx, tx, sub, changes, position, at, status)
+	if err != nil {
+		return nil, err
 	}
-
-	var events []Event
-	for _, object := range objects {
-		ids := byObject[object]
-		e := Event{
-			SubscriptionID: sub.ID,
-			Identity:       sub.Identity,
-			Subscription:   sub.Slug,
-			Source:         sub.Source,
-			Account:        sub.Account,
-			Trigger:        sub.Trigger,
-			ObjectID:       object,
-			ItemIDs:        ids,
-			Position:       position,
-			IdempotencyKey: idempotencyKey(sub, object, ids[len(ids)-1]),
-			Status:         status,
-			CreatedAt:      at,
-		}
+	for i := range events {
+		e := &events[i]
+		ids := e.ItemIDs
 		raw, _ := json.Marshal(ids)
 		if err := tx.QueryRowContext(ctx, s.q(`
 			INSERT INTO event (subscription_id, trigger_name, account, object_id, item_ids, position,
@@ -313,12 +282,60 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 				return nil, err
 			}
 		}
-		events = append(events, e)
 	}
 	if err := s.putCursor(ctx, tx, sub, position, at); err != nil {
 		return nil, err
 	}
 	return events, tx.Commit()
+}
+
+// Preview returns the events Record would store, without storing anything.
+func (s *Store) Preview(ctx context.Context, sub subscription.Subscription, changes []Change, position, status string) ([]Event, error) {
+	return s.plan(ctx, s.db, sub, changes, position, time.Now(), status)
+}
+
+// plan groups the changes not reported yet into events, one per object, in the order
+// the source saw them.
+func (s *Store) plan(ctx context.Context, db querier, sub subscription.Subscription, changes []Change, position string, at time.Time, status string) ([]Event, error) {
+	var objects []string
+	byObject := map[string][]string{}
+	seen := map[string]bool{}
+	for _, c := range changes {
+		if seen[c.Item] {
+			continue
+		}
+		seen[c.Item] = true
+		done, err := s.reported(ctx, db, sub.ID, c.Item)
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			continue
+		}
+		if _, ok := byObject[c.Object]; !ok {
+			objects = append(objects, c.Object)
+		}
+		byObject[c.Object] = append(byObject[c.Object], c.Item)
+	}
+	var events []Event
+	for _, object := range objects {
+		ids := byObject[object]
+		events = append(events, Event{
+			SubscriptionID: sub.ID,
+			Identity:       sub.Identity,
+			Subscription:   sub.Slug,
+			Source:         sub.Source,
+			Account:        sub.Account,
+			Trigger:        sub.Trigger,
+			ObjectID:       object,
+			ItemIDs:        ids,
+			Position:       position,
+			IdempotencyKey: idempotencyKey(sub, object, ids[len(ids)-1]),
+			Status:         status,
+			CreatedAt:      at,
+		})
+	}
+	return events, nil
 }
 
 // The key comes from the work item (object) and its newest item, never from content,
