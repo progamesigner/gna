@@ -93,9 +93,9 @@ func TestSubscriptionCommands(t *testing.T) {
 			"--account", "work@example.com", "--label", "L", "--trigger", "t")
 		fails("no google connector", "subscription", "add", "--identity", "personal", "--slug", "x",
 			"--account", "nobody@example.com", "--label", "L", "--trigger", "t")
-		fails("--label is required", "subscription", "add", "--identity", "personal", "--slug", "x",
+		fails("label is required", "subscription", "add", "--identity", "personal", "--slug", "x",
 			"--account", "me@example.com", "--trigger", "t")
-		fails("--slug", "subscription", "add", "--identity", "personal", "--slug", "Bad", "--account", "me@example.com",
+		fails("slug", "subscription", "add", "--identity", "personal", "--slug", "Bad", "--account", "me@example.com",
 			"--label", "L", "--trigger", "t")
 
 		must("version 2", "subscription", "update", "personal:billing", "--label", "Label_2", "--if-version", "1")

@@ -12,9 +12,12 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/progamesigner/gna/internal/manage"
 	"github.com/progamesigner/gna/internal/store"
 	"github.com/progamesigner/gna/internal/subscription"
 )
+
+func (a *app) manage() *manage.Service { return &manage.Service{Store: a.db, Sources: a.sources()} }
 
 // subscriptionFields are the flags that describe what a subscription watches. Each
 // source's filter key is its own flag, e.g. --label for Gmail.
@@ -36,18 +39,13 @@ func (a *app) fieldFlags(fs *flag.FlagSet, defaultSource string) *subscriptionFi
 	return f
 }
 
-// connector finds the connector an account is read through, for a source.
-func (a *app) connectorFor(ctx context.Context, src, account string) (store.Connector, error) {
-	s, ok := a.sources()[src]
-	if !ok {
-		_, err := subscription.FilterKey(filterKeys(a.sources()), src)
-		return store.Connector{}, err
+// fields reads the flags for a subscription of source src.
+func (a *app) fields(f *subscriptionFields, src string) manage.Fields {
+	out := manage.Fields{Account: f.account, Trigger: f.trigger}
+	if key, ok := filterKeys(a.sources())[src]; ok {
+		out.Filter = *f.filters[key]
 	}
-	c, err := a.db.Connector(ctx, store.ConnectorRef(s.Connector(), account))
-	if errors.Is(err, store.ErrNotFound) {
-		return c, fmt.Errorf("no %s connector for %s; run `gna connector add %s` first", s.Connector(), account, s.Connector())
-	}
-	return c, err
+	return out
 }
 
 func (a *app) subscriptionAdd(ctx context.Context, args []string, out io.Writer) error {
@@ -59,21 +57,7 @@ func (a *app) subscriptionAdd(ctx context.Context, args []string, out io.Writer)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if err := subscription.ValidateIdentity(*identity); err != nil {
-		return fmt.Errorf("--identity: %w", err)
-	}
-	if err := subscription.ValidateSlug(*slug); err != nil {
-		return fmt.Errorf("--slug %w", err)
-	}
-	r := store.SubscriptionRecord{Identity: *identity, Slug: *slug, Source: f.source, Status: subscription.StatusActive,
-		ManagedBy: store.ManagedByCLI}
-	if *disabled {
-		r.Status = subscription.StatusDisabled
-	}
-	if err := a.applyFields(ctx, &r, f, true); err != nil {
-		return err
-	}
-	created, err := a.db.CreateSubscription(ctx, r)
+	created, err := a.manage().Create(ctx, *identity, *slug, f.source, a.fields(f, f.source), *disabled, store.ManagedByCLI)
 	if err != nil {
 		return err
 	}
@@ -81,60 +65,13 @@ func (a *app) subscriptionAdd(ctx context.Context, args []string, out io.Writer)
 	return nil
 }
 
-// applyFields sets the record's connector, spec and route from the flags that were
-// given; all of them are required for a new record.
-func (a *app) applyFields(ctx context.Context, r *store.SubscriptionRecord, f *subscriptionFields, all bool) error {
-	if f.source != r.Source {
-		return errors.New("--source cannot change; archive the subscription and add a new one")
-	}
-	key, err := subscription.FilterKey(filterKeys(a.sources()), r.Source)
-	if err != nil {
-		return err
-	}
-	if all || f.account != "" {
-		if f.account == "" {
-			return errors.New("--account is required")
-		}
-		c, err := a.connectorFor(ctx, r.Source, f.account)
-		if err != nil {
-			return err
-		}
-		if c.Identity != r.Identity {
-			return fmt.Errorf("connector %s belongs to identity %s, not %s", c.Ref(), c.Identity, r.Identity)
-		}
-		r.ConnectorID = c.ID
-	}
-	if filter := *f.filters[key]; all || filter != "" {
-		if filter == "" {
-			return fmt.Errorf("--%s is required", key)
-		}
-		if r.Spec, err = subscription.EncodeSpec(key, filter); err != nil {
-			return err
-		}
-		r.SpecVersion = subscription.SpecVersion
-	}
-	if all || f.trigger != "" {
-		if r.RouteConfig, err = subscription.EncodeRoute(f.trigger); err != nil {
-			return fmt.Errorf("--%w", err)
-		}
-	}
-	return nil
-}
-
-// target parses IDENTITY:SLUG and reads that subscription, checking --if-version.
-func (a *app) target(ctx context.Context, name string, ifVersion int) (store.SubscriptionRecord, error) {
+// target parses IDENTITY:SLUG.
+func target(name string) (identity, slug string, err error) {
 	identity, slug, ok := strings.Cut(name, ":")
 	if !ok {
-		return store.SubscriptionRecord{}, fmt.Errorf("%q is not IDENTITY:SLUG", name)
+		return "", "", fmt.Errorf("%q is not IDENTITY:SLUG", name)
 	}
-	r, err := a.db.SubscriptionBySlug(ctx, identity, slug)
-	if errors.Is(err, store.ErrNotFound) {
-		return r, fmt.Errorf("no subscription %s", name)
-	}
-	if err == nil && ifVersion != 0 && r.Version != ifVersion {
-		return r, fmt.Errorf("%s is at version %d, not %d: %w", name, r.Version, ifVersion, store.ErrConflict)
-	}
-	return r, err
+	return identity, slug, nil
 }
 
 func splitTarget(fs *flag.FlagSet, args []string) (string, error) {
@@ -152,17 +89,18 @@ func (a *app) subscriptionUpdate(ctx context.Context, args []string, out io.Writ
 	if err != nil {
 		return err
 	}
-	r, err := a.target(ctx, name, *ifVersion)
+	identity, slug, err := target(name)
 	if err != nil {
 		return err
 	}
-	if f.source == "" {
-		f.source = r.Source
-	}
-	if err := a.applyFields(ctx, &r, f, false); err != nil {
+	current, err := a.manage().Get(ctx, identity, slug, 0)
+	if err != nil {
 		return err
 	}
-	updated, err := a.db.UpdateSubscription(ctx, r)
+	if f.source != "" && f.source != current.Source {
+		return errors.New("--source cannot change; archive the subscription and add a new one")
+	}
+	updated, err := a.manage().Update(ctx, identity, slug, *ifVersion, a.fields(f, current.Source))
 	if err != nil {
 		return err
 	}
@@ -177,13 +115,13 @@ func (a *app) subscriptionSetStatus(ctx context.Context, verb string, args []str
 	if err != nil {
 		return err
 	}
-	r, err := a.target(ctx, name, *ifVersion)
+	identity, slug, err := target(name)
 	if err != nil {
 		return err
 	}
-	r.Status = map[string]string{"enable": subscription.StatusActive, "disable": subscription.StatusDisabled,
+	status := map[string]string{"enable": subscription.StatusActive, "disable": subscription.StatusDisabled,
 		"archive": subscription.StatusArchived}[verb]
-	updated, err := a.db.UpdateSubscription(ctx, r)
+	updated, err := a.manage().SetStatus(ctx, identity, slug, *ifVersion, status)
 	if err != nil {
 		return err
 	}
