@@ -2,8 +2,6 @@ package watch
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -13,16 +11,16 @@ import (
 	"github.com/progamesigner/gna/internal/subscription"
 )
 
-// Manager reconciles the subscription source with running workers on every reload.
+// Manager reconciles the active subscriptions in the database with running workers on
+// every reload.
 //
-// A record that is malformed, duplicated or gone is dropped at once (its worker stops
-// and its cursor is cleared) and leaves a notice; the last good version is never kept.
-// A valid record whose account cannot be read right now (no active connector, missing
-// scope) is paused instead: its cursor stays, so it catches up once the account is
-// authorized again.
+// A subscription that is no longer active (disabled, archived) stops; the store already
+// cleared its cursor when it left active. An active one that cannot run right now (no
+// active connector, missing scope, a spec this build cannot read) is paused: its cursor
+// stays, so it catches up once the problem is fixed, and it leaves one notice. If the
+// database cannot be read, every worker keeps running as it was.
 type Manager struct {
-	Source subscription.Source
-	// FilterKeys maps each source kind to its filter key, e.g. "gmail" to "label".
+	// FilterKeys maps each source kind to its spec's filter key, e.g. "gmail" to "label".
 	FilterKeys map[string]string
 	// Check says why sub cannot run now, or nil when it can.
 	Check   func(context.Context, subscription.Subscription) error
@@ -32,14 +30,12 @@ type Manager struct {
 	Backoff Backoff
 	Log     *slog.Logger
 
-	mu       sync.Mutex
-	running  map[string]*running
-	problems map[string]store.Notice
-	paused   map[string]store.Notice
+	mu      sync.Mutex
+	running map[string]*running
+	paused  map[string]store.Notice
 }
 
 type running struct {
-	ref    string
 	sub    subscription.Subscription
 	worker *Worker
 }
@@ -58,10 +54,10 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 }
 
 // Hint asks one subscription's worker to tick now; false when it is not running.
-func (m *Manager) Hint(identity, id string) bool {
+func (m *Manager) Hint(identity, slug string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	r, ok := m.running[identity+":"+id]
+	r, ok := m.running[identity+":"+slug]
 	if ok && r.worker != nil {
 		r.worker.Hint()
 		return true
@@ -69,10 +65,10 @@ func (m *Manager) Hint(identity, id string) bool {
 	return false
 }
 
-func (m *Manager) Worker(identity, id string) *Worker {
+func (m *Manager) Worker(identity, slug string) *Worker {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if r, ok := m.running[identity+":"+id]; ok {
+	if r, ok := m.running[identity+":"+slug]; ok {
 		return r.worker
 	}
 	return nil
@@ -94,123 +90,99 @@ func (m *Manager) StopAll() {
 	}
 }
 
-// Reload reads the source once and returns the ids of the running subscriptions.
+// Reload reads the active subscriptions once and returns the keys of the running ones.
 func (m *Manager) Reload(ctx context.Context) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.running == nil {
 		m.running = map[string]*running{}
 	}
-	entries, err := m.Source.List(ctx)
+	p, err := m.Plan(ctx)
 	if err != nil {
-		// Retain the references until a complete snapshot can confirm which notes disappeared.
-		for _, r := range m.running {
+		m.Log.Error("cannot read subscriptions; workers keep running", "error", err)
+		return sortedKeys(m.running)
+	}
+	// Report each pause once, until it changes or goes away.
+	for _, key := range sortedKeys(p.paused) {
+		if m.paused[key] != p.paused[key] {
+			m.notice(ctx, p.paused[key])
+		}
+	}
+	m.paused = p.paused
+
+	for key, r := range m.running {
+		if _, ok := p.wanted[key]; !ok {
 			r.stop()
-		}
-		if m.problems == nil {
-			m.problems = map[string]store.Notice{}
-		}
-		if _, reported := m.problems["source"]; !reported {
-			n := store.Notice{Kind: "subscription_paused", Subject: "source", Detail: fmt.Sprintf("subscription source unavailable: %v", err)}
-			m.notice(ctx, n)
-			m.problems["source"] = n
-		}
-		return nil
-	}
-	wanted, problems, paused := m.load(ctx, entries)
-
-	// Report each problem once, until it changes or goes away.
-	for _, ref := range sortedKeys(problems) {
-		if m.problems[ref] != problems[ref] {
-			m.notice(ctx, problems[ref])
+			delete(m.running, key)
 		}
 	}
-	for _, id := range sortedKeys(paused) {
-		if m.paused[id] != paused[id] {
-			m.notice(ctx, paused[id])
-		}
-	}
-	m.problems, m.paused = problems, paused
-
-	for id, r := range m.running {
-		if _, ok := wanted[id]; ok {
-			continue
-		}
-		r.stop()
-		delete(m.running, id)
-		if _, ok := paused[id]; ok {
-			continue
-		}
-		if err := m.Store.DeleteCursor(ctx, r.sub.Identity, r.sub.ID); err != nil {
-			m.Log.Error("cannot clear cursor", "subscription", id, "error", err)
-		}
-		if _, bad := problems[r.sub.Identity+":"+r.ref]; !bad {
-			m.notice(ctx, store.Notice{Identity: r.sub.Identity, Kind: "subscription_dropped", Subject: r.ref, Detail: r.sub.ID + " is gone or disabled; dropped"})
-		}
-	}
-
-	for id, w := range wanted {
-		if r, ok := m.running[id]; ok {
-			if r.worker != nil && r.sub == w.sub {
-				r.ref = w.ref
+	for key, sub := range p.wanted {
+		if r, ok := m.running[key]; ok {
+			if r.worker != nil && r.sub == sub {
 				continue
 			}
 			r.stop()
 		}
-		w.worker = StartWorker(w.sub, m.Tick, m.Poll, m.Backoff, m.Log)
-		m.running[id] = w
+		m.running[key] = &running{sub: sub, worker: StartWorker(sub, m.Tick, m.Poll, m.Backoff, m.Log)}
 	}
 	return sortedKeys(m.running)
 }
 
-func (m *Manager) load(ctx context.Context, entries []subscription.Entry) (wanted map[string]*running, problems, paused map[string]store.Notice) {
-	wanted, problems, paused = map[string]*running{}, map[string]store.Notice{}, map[string]store.Notice{}
-	var valid []*running
-	count := map[string]int{}
-	for _, e := range entries {
-		key := e.Identity + ":" + e.Ref
-		problem := func(err error) {
-			problems[key] = store.Notice{Identity: e.Identity, Kind: "subscription_invalid", Subject: e.Ref, Detail: err.Error()}
-		}
-		if err := subscription.ValidateIdentity(e.Identity); err != nil {
-			problem(err)
-			continue
-		}
-		if e.Err != nil {
-			problem(e.Err)
-			continue
-		}
-		sub, err := subscription.FromMap(e.Fields, m.FilterKeys)
-		sub.Identity = e.Identity
-		switch {
-		case errors.Is(err, subscription.ErrDisabled):
-		case err != nil:
-			problem(err)
-		default:
-			valid = append(valid, &running{ref: e.Ref, sub: sub})
-			count[sub.Key()]++
-		}
+// Plan is what one reload would run, and why the rest would not.
+type Plan struct {
+	wanted map[string]subscription.Subscription
+	paused map[string]store.Notice
+}
+
+// Running lists the subscriptions that would run, by key.
+func (p Plan) Running() []subscription.Subscription {
+	var out []subscription.Subscription
+	for _, k := range sortedKeys(p.wanted) {
+		out = append(out, p.wanted[k])
 	}
-	for _, r := range valid {
-		switch {
-		case count[r.sub.Key()] > 1:
-			problems[r.sub.Identity+":"+r.ref] = store.Notice{Identity: r.sub.Identity, Kind: "subscription_invalid", Subject: r.ref, Detail: "duplicate id " + r.sub.ID}
-		case m.Check != nil:
-			if err := m.Check(ctx, r.sub); err != nil {
-				paused[r.sub.Key()] = store.Notice{Identity: r.sub.Identity, Kind: "subscription_paused", Subject: r.sub.ID, Detail: err.Error()}
+	return out
+}
+
+// Paused maps the key of each active subscription that cannot run to its notice.
+func (p Plan) Paused() map[string]store.Notice { return p.paused }
+
+// Plan reads the active subscriptions and checks each one, starting nothing and
+// recording nothing.
+func (m *Manager) Plan(ctx context.Context) (Plan, error) {
+	records, err := m.Store.Subscriptions(ctx, "", subscription.StatusActive)
+	if err != nil {
+		return Plan{}, err
+	}
+	p := Plan{wanted: map[string]subscription.Subscription{}, paused: map[string]store.Notice{}}
+	for _, r := range records {
+		key := r.Identity + ":" + r.Slug
+		pause := func(err error) {
+			p.paused[key] = store.Notice{Kind: store.NoticeSubscriptionPaused, SubscriptionID: r.ID, Detail: err.Error()}
+		}
+		filterKey, err := subscription.FilterKey(m.FilterKeys, r.Source)
+		if err != nil {
+			pause(err)
+			continue
+		}
+		sub, err := r.Subscription(filterKey)
+		if err != nil {
+			pause(err)
+			continue
+		}
+		if m.Check != nil {
+			if err := m.Check(ctx, sub); err != nil {
+				pause(err)
 				continue
 			}
-			fallthrough
-		default:
-			wanted[r.sub.Key()] = r
 		}
+		p.wanted[key] = sub
 	}
-	return
+	return p, nil
 }
 
 func (m *Manager) notice(ctx context.Context, n store.Notice) {
-	if err := m.Store.Notice(ctx, n.Identity, n.Kind, n.Subject, n.Detail); err != nil {
-		m.Log.Error("cannot record notice", "kind", n.Kind, "subject", n.Subject, "error", err)
+	if err := m.Store.Notice(ctx, n); err != nil {
+		m.Log.Error("cannot record notice", "kind", n.Kind, "subscription_id", n.SubscriptionID, "error", err)
 	}
 }
 

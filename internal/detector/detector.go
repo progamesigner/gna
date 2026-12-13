@@ -49,7 +49,7 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	}
 	d.deliverPending(ctx, sink, sub)
 
-	cursor, err := d.Store.Cursor(ctx, sub.Identity, sub.ID)
+	cursor, err := d.Store.Cursor(ctx, sub.ID)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -74,8 +74,8 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	// The Shadow record: the event row plus one structured log line.
 	for _, e := range events {
 		d.Log.Info("detected",
-			"identity", e.Identity, "subscription", e.SubscriptionID, "source", e.Source, "account", e.Account,
-			"object_id", e.ObjectID, "item_ids", e.ItemIDs, "version", e.Version, "status", e.Status)
+			"identity", e.Identity, "subscription", e.Subscription, "source", e.Source, "account", e.Account,
+			"object_id", e.ObjectID, "item_ids", e.ItemIDs, "position", e.Position, "status", e.Status)
 	}
 	d.deliverPending(ctx, sink, sub)
 	return Outcome{Events: len(events)}, nil
@@ -86,9 +86,9 @@ func (d *Detector) deliverPending(ctx context.Context, sink Sink, sub subscripti
 	if sink == nil {
 		return
 	}
-	events, err := d.Store.PendingEvents(ctx, sub.Identity, sub.ID)
+	events, err := d.Store.PendingEvents(ctx, sub.ID)
 	if err != nil {
-		d.Log.Warn("cannot read pending events", "subscription", sub.ID, "error", err)
+		d.Log.Warn("cannot read pending events", "subscription", sub.Key(), "error", err)
 		return
 	}
 	for _, e := range events {

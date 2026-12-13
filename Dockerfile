@@ -13,8 +13,6 @@ FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /out/gna /gna
 # The default SQLite file lives on a volume: run one replica. A postgres:// URL lifts that.
 VOLUME /data
-ENV GNA_DATABASE_URL=/data/gna.db \
-    GNA_SUBSCRIPTIONS_DIR=/config/subscriptions \
-    GNA_SUBSCRIPTIONS_IDENTITY=""
+ENV GNA_DATABASE_URL=/data/gna.db
 USER nonroot:nonroot
 ENTRYPOINT ["/gna"]

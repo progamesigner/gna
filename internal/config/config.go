@@ -1,6 +1,7 @@
 // Package config reads Gná's settings from environment variables. Only two of them
 // matter for secrets: where the database is and the key that encrypts credentials in
-// it. Accounts, OAuth clients and sink tokens live in the database, set with `gna`.
+// it. Accounts, subscriptions, OAuth clients and sink tokens live in the database, set
+// with `gna`.
 package config
 
 import (
@@ -13,15 +14,13 @@ import (
 
 type Config struct {
 	// DatabaseURL is a SQLite path or a postgres:// URL.
-	DatabaseURL           string
-	Box                   *secret.Box
-	SubscriptionsDir      string
-	SubscriptionsIdentity string
-	PollInterval          time.Duration
-	ReloadInterval        time.Duration
-	ResyncSkew            time.Duration
-	BackoffBase           time.Duration
-	BackoffMax            time.Duration
+	DatabaseURL    string
+	Box            *secret.Box
+	PollInterval   time.Duration
+	ReloadInterval time.Duration
+	ResyncSkew     time.Duration
+	BackoffBase    time.Duration
+	BackoffMax     time.Duration
 }
 
 func Load(env func(string) string) (Config, error) {
@@ -31,11 +30,7 @@ func Load(env func(string) string) (Config, error) {
 		}
 		return fallback
 	}
-	c := Config{
-		DatabaseURL:           get("GNA_DATABASE_URL", "/data/gna.db"),
-		SubscriptionsIdentity: env("GNA_SUBSCRIPTIONS_IDENTITY"),
-		SubscriptionsDir:      get("GNA_SUBSCRIPTIONS_DIR", "/config/subscriptions"),
-	}
+	c := Config{DatabaseURL: get("GNA_DATABASE_URL", "/data/gna.db")}
 	var errs []error
 	box, err := secret.Open(env("GNA_SECRET_KEY"))
 	if err != nil {

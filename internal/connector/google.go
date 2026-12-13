@@ -94,9 +94,9 @@ func (g *Google) Add(ctx context.Context, identity, account string, scopes []str
 	if err := subscription.ValidateIdentity(identity); err != nil {
 		return store.Connector{}, err
 	}
-	owner, err := g.Store.Connector(ctx, store.ConnectorID(KindGoogle, account))
+	owner, err := g.Store.Connector(ctx, store.ConnectorRef(KindGoogle, account))
 	if err == nil && owner.Identity != identity {
-		return store.Connector{}, fmt.Errorf("connector %s belongs to identity %s, cannot add under identity %s", owner.ID, owner.Identity, identity)
+		return store.Connector{}, fmt.Errorf("connector %s belongs to identity %s, cannot add under identity %s", owner.Ref(), owner.Identity, identity)
 	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return store.Connector{}, err
@@ -153,7 +153,7 @@ func (g *Google) Add(ctx context.Context, identity, account string, scopes []str
 	c, err := g.Store.PutConnector(ctx, identity, KindGoogle, account, requested, oauth.Grant{RefreshToken: token.RefreshToken})
 	if err == nil {
 		g.forget(c.Account)
-		fmt.Fprintf(out, "\nConnected %s with %s.\n", c.ID, strings.Join(requested, " "))
+		fmt.Fprintf(out, "\nConnected %s with %s.\n", c.Ref(), strings.Join(requested, " "))
 	}
 	return c, err
 }
@@ -237,7 +237,7 @@ func (g *Google) load(ctx context.Context, account string) (oauth.Client, oauth.
 		return client, oauth.Grant{}, err
 	}
 	var grant oauth.Grant
-	err = g.Store.ConnectorToken(ctx, store.ConnectorID(KindGoogle, account), &grant)
+	err = g.Store.ConnectorToken(ctx, store.ConnectorRef(KindGoogle, account), &grant)
 	if errors.Is(err, store.ErrNotFound) {
 		err = fmt.Errorf("no Google connector for %s", account)
 	}
@@ -256,7 +256,7 @@ func (g *Google) Tokens(account string) *oauth.Source {
 	if s, ok := g.sources[account]; ok {
 		return s
 	}
-	id := store.ConnectorID(KindGoogle, account)
+	id := store.ConnectorRef(KindGoogle, account)
 	s := &oauth.Source{
 		TokenURL: g.tokenURL(),
 		HTTP:     g.HTTP,
@@ -264,7 +264,7 @@ func (g *Google) Tokens(account string) *oauth.Source {
 		Revoked: func(ctx context.Context, err error) {
 			_ = g.Store.MarkConnector(ctx, id, store.ConnectorRevoked)
 			if c, readErr := g.Store.Connector(ctx, id); readErr == nil {
-				_ = g.Store.Notice(ctx, c.Identity, "connector_revoked", id, err.Error())
+				_ = g.Store.Notice(ctx, store.Notice{Kind: store.NoticeConnectorRevoked, ConnectorID: c.ID, Detail: err.Error()})
 			}
 		},
 	}
@@ -280,7 +280,7 @@ func (g *Google) forget(account string) {
 
 // Check says why a source needing scopes cannot read account now, or nil.
 func (g *Google) Check(ctx context.Context, identity, account string, scopes []string) error {
-	c, err := g.Store.Connector(ctx, store.ConnectorID(KindGoogle, account))
+	c, err := g.Store.Connector(ctx, store.ConnectorRef(KindGoogle, account))
 	if errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("no Google connector for %s", account)
 	}
@@ -288,14 +288,14 @@ func (g *Google) Check(ctx context.Context, identity, account string, scopes []s
 		return err
 	}
 	if c.Identity != identity {
-		return fmt.Errorf("subscription identity %s cannot read connector %s owned by identity %s", identity, c.ID, c.Identity)
+		return fmt.Errorf("subscription identity %s cannot read connector %s owned by identity %s", identity, c.Ref(), c.Identity)
 	}
 	if c.Status != store.ConnectorActive {
-		return fmt.Errorf("connector %s is %s", c.ID, c.Status)
+		return fmt.Errorf("connector %s is %s", c.Ref(), c.Status)
 	}
 	for _, s := range scopes {
 		if !slices.Contains(c.Scopes, s) {
-			return fmt.Errorf("connector %s lacks %s", c.ID, s)
+			return fmt.Errorf("connector %s lacks %s", c.Ref(), s)
 		}
 	}
 	return nil

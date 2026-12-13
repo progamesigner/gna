@@ -104,7 +104,7 @@ func (f *fixture) browser(code string) func(*url.URL) {
 func TestAddThroughLoopbackStoresAnActiveConnector(t *testing.T) {
 	f := newFixture(t)
 	c, err := f.add(nil, f.browser("good-code"))
-	if err != nil || c.ID != "google:me@example.com" {
+	if err != nil || c.Ref() != "google:me@example.com" {
 		t.Fatalf("connector = %+v, %v", c, err)
 	}
 	if err := f.c.Check(t.Context(), "personal", account, []string{gmail.ScopeMetadata}); err != nil {

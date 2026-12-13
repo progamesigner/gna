@@ -43,7 +43,7 @@ func (s *Source) Observe(ctx context.Context, sub subscription.Subscription, cur
 		version, err := c.Profile(ctx)
 		return source.Result{Baseline: true, Version: version}, err
 	}
-	records, version, err := c.History(ctx, cursor.Version, sub.Filter)
+	records, version, err := c.History(ctx, cursor.Position, sub.Filter)
 	if errors.Is(err, ErrHistoryExpired) {
 		return s.resync(ctx, c, sub, cursor)
 	}
@@ -51,7 +51,7 @@ func (s *Source) Observe(ctx context.Context, sub subscription.Subscription, cur
 		return source.Result{}, err
 	}
 	if version == "" {
-		version = cursor.Version
+		version = cursor.Position
 	}
 	return source.Result{Version: version, Changes: changes(records, sub.Filter)}, nil
 }
@@ -77,8 +77,8 @@ func changes(records []*api.History, label string) []store.Change {
 // list the label newest first and keep unreported messages that arrived after the last
 // good sync minus the skew. Older mail is never reported.
 func (s *Source) resync(ctx context.Context, c *Client, sub subscription.Subscription, cursor *store.Cursor) (source.Result, error) {
-	if err := s.Store.Notice(ctx, sub.Identity, "cursor_expired", sub.ID,
-		fmt.Sprintf("history %s expired; resyncing", cursor.Version)); err != nil {
+	if err := s.Store.Notice(ctx, store.Notice{Kind: store.NoticeCursorExpired, SubscriptionID: sub.ID,
+		Detail: fmt.Sprintf("history %s expired; resyncing", cursor.Position)}); err != nil {
 		return source.Result{}, err
 	}
 	version, err := c.Profile(ctx)
@@ -95,7 +95,7 @@ scan:
 			return source.Result{}, err
 		}
 		for _, m := range msgs {
-			reported, err := s.Store.Reported(ctx, sub.Identity, sub.ID, m.Id)
+			reported, err := s.Store.Reported(ctx, sub.ID, m.Id)
 			if err != nil {
 				return source.Result{}, err
 			}

@@ -22,8 +22,8 @@ func TestAccountsDoNotMix(t *testing.T) {
 		gm := &gmail.Source{Client: func(account string) *gmail.Client { return boxes[account].Client() }, Store: db}
 		d := &detector.Detector{Sources: map[string]source.Source{"gmail": gm}, Store: db, Log: quiet}
 		subs := []subscription.Subscription{
-			{Identity: "personal", ID: "billing", Source: "gmail", Account: "a@example.com", Filter: label, Trigger: "billing"},
-			{Identity: "company", ID: "billing", Source: "gmail", Account: "b@example.com", Filter: label, Trigger: "billing"},
+			storetest.Subscription(t, db, "personal", "billing", "a@example.com", label, "billing"),
+			storetest.Subscription(t, db, "company", "billing", "b@example.com", label, "billing"),
 		}
 		for _, s := range subs {
 			if _, err := d.Tick(ctx, s); err != nil {
@@ -36,11 +36,11 @@ func TestAccountsDoNotMix(t *testing.T) {
 
 		for i, want := range []int{1, 1} {
 			if out, err := d.Tick(ctx, subs[i]); err != nil || out != (detector.Outcome{Events: want}) {
-				t.Fatalf("%s: %+v, %v", subs[i].ID, out, err)
+				t.Fatalf("%s: %+v, %v", subs[i].Key(), out, err)
 			}
 		}
-		a, _ := db.Events(ctx, "personal", "billing")
-		b, _ := db.Events(ctx, "company", "billing")
+		a, _ := db.Events(ctx, subs[0].ID)
+		b, _ := db.Events(ctx, subs[1].ID)
 		if len(a) != 1 || len(a[0].ItemIDs) != 2 || a[0].Identity != "personal" || a[0].Account != "a@example.com" ||
 			len(b) != 1 || len(b[0].ItemIDs) != 1 || b[0].Identity != "company" || b[0].Account != "b@example.com" ||
 			a[0].IdempotencyKey == b[0].IdempotencyKey {

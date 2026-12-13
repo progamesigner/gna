@@ -1,97 +1,87 @@
 package subscription
 
 import (
-	"errors"
-	"os"
-	"path/filepath"
+	"encoding/json"
 	"strings"
 	"testing"
 )
 
-const account = "me@example.com"
-
-var filterKeys = map[string]string{"gmail": "label"}
-
-func note(lines ...string) []byte {
-	return []byte("---\n" + strings.Join(lines, "\n") + "\n---\nNotes for people.\n")
+func TestSlugs(t *testing.T) {
+	for _, ok := range []string{"personal", "company_1", "company-1", "a", strings.Repeat("a", 64)} {
+		if err := ValidateSlug(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "Company", "company:other", "-a", "a b", strings.Repeat("a", 65)} {
+		if ValidateSlug(bad) == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
 }
 
-var valid = []string{"id: billing", "source: gmail", "account: " + account, "label: Label_billing", "trigger: gmail-billing", "tags: [gna]"}
+func TestSpecRoundTripsOnlyItsOwnKey(t *testing.T) {
+	spec, err := EncodeSpec("label", "Label_1")
+	if err != nil || string(spec) != `{"label":"Label_1"}` {
+		t.Fatalf("spec = %s, %v", spec, err)
+	}
+	if f, err := DecodeSpec(spec, SpecVersion, "label"); err != nil || f != "Label_1" {
+		t.Fatalf("filter = %q, %v", f, err)
+	}
+	for name, tc := range map[string]struct {
+		spec    string
+		version int
+	}{
+		"other key":   {`{"folder":"x"}`, SpecVersion},
+		"extra key":   {`{"label":"x","q":"from:me"}`, SpecVersion},
+		"empty":       {`{"label":""}`, SpecVersion},
+		"not object":  {`["label"]`, SpecVersion},
+		"new version": {`{"label":"x"}`, SpecVersion + 1},
+	} {
+		if _, err := DecodeSpec(json.RawMessage(tc.spec), tc.version, "label"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := EncodeSpec("label", ""); err == nil {
+		t.Error("empty filter accepted")
+	}
+}
 
-func parse(t *testing.T, lines ...string) (Subscription, error) {
-	t.Helper()
-	m, err := Frontmatter(note(lines...))
+func TestRouteNeedsExactlyATrigger(t *testing.T) {
+	route, err := EncodeRoute("gmail-billing")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return FromMap(m, filterKeys)
-}
-
-func without(key string) []string {
-	var out []string
-	for _, l := range valid {
-		if !strings.HasPrefix(l, key+":") {
-			out = append(out, l)
+	if r, err := DecodeRoute(route); err != nil || r.Trigger != "gmail-billing" {
+		t.Fatalf("route = %+v, %v", r, err)
+	}
+	for _, bad := range []string{`{}`, `{"trigger":"Bad"}`, `{"trigger":"t","url":"x"}`} {
+		if _, err := DecodeRoute(json.RawMessage(bad)); err == nil {
+			t.Errorf("%s accepted", bad)
 		}
 	}
-	return out
 }
 
-func TestValidNote(t *testing.T) {
-	s, err := parse(t, valid...)
-	if err != nil || s != (Subscription{ID: "billing", Source: "gmail", Account: account, Filter: "Label_billing", Trigger: "gmail-billing"}) {
-		t.Fatalf("got %+v, %v", s, err)
+// The hash ignores JSON formatting but changes with anything the cursor depends on.
+func TestSpecHash(t *testing.T) {
+	base, _ := SpecHash("gmail", 1, json.RawMessage(`{"label":"A"}`), 1)
+	same, _ := SpecHash("gmail", 1, json.RawMessage(`{ "label" : "A" }`), 1)
+	if base != same || len(base) != 64 {
+		t.Fatalf("hash %s vs %s", base, same)
 	}
-}
-
-func TestMalformedFrontmatter(t *testing.T) {
-	for text, want := range map[string]string{
-		"id: billing\n":             "no frontmatter block",
-		"---\nid: [unclosed\n---\n": "invalid YAML",
-		"---\n- a\n---\n":           "frontmatter must be a mapping",
-		"---\nid: a\nid: b\n---\n":  "invalid YAML",
+	for name, h := range map[string]func() (string, error){
+		"source":    func() (string, error) { return SpecHash("calendar", 1, json.RawMessage(`{"label":"A"}`), 1) },
+		"connector": func() (string, error) { return SpecHash("gmail", 2, json.RawMessage(`{"label":"A"}`), 1) },
+		"spec":      func() (string, error) { return SpecHash("gmail", 1, json.RawMessage(`{"label":"B"}`), 1) },
+		"version":   func() (string, error) { return SpecHash("gmail", 1, json.RawMessage(`{"label":"A"}`), 2) },
 	} {
-		if _, err := Frontmatter([]byte(text)); err == nil || !strings.HasPrefix(err.Error(), want) {
-			t.Errorf("%q: err = %v, want %q", text, err, want)
+		if got, err := h(); err != nil || got == base {
+			t.Errorf("%s change kept the hash: %v", name, err)
 		}
 	}
 }
 
-func TestInvalidFields(t *testing.T) {
-	for _, c := range []struct {
-		lines []string
-		want  string
-	}{
-		{without("label"), "missing label"},
-		{append(valid, "lable: x"), "unknown keys: lable"},
-		{without("source"), "missing source"},
-		{append(without("source"), "source: imap"), "unknown source imap"},
-		{append(without("id"), "id: Bad Id"), "id must match"},
-		{append(without("label"), "label: 123"), "label must be a non-empty string"},
-		{append(valid, "enabled: maybe"), "enabled must be true or false"},
-	} {
-		if _, err := parse(t, c.lines...); err == nil || !strings.HasPrefix(err.Error(), c.want) {
-			t.Errorf("%v: err = %v, want %q", c.lines, err, c.want)
-		}
-	}
-	if _, err := parse(t, append(valid, "enabled: false")...); !errors.Is(err, ErrDisabled) {
-		t.Errorf("enabled: false gave %v", err)
-	}
-}
-
-func TestIdentityCannotBeDeclaredInFrontmatter(t *testing.T) {
-	if _, err := parse(t, append(valid, "identity: company")...); err == nil || !strings.Contains(err.Error(), "unknown keys: identity") {
+func TestUnknownSource(t *testing.T) {
+	if _, err := FilterKey(map[string]string{"gmail": "label"}, "drive"); err == nil || !strings.Contains(err.Error(), "gmail") {
 		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestDirectorySuppliesTrustedIdentity(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "billing.md"), note(valid...), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	entries, err := (Directory{Path: dir, Identity: "company"}).List(t.Context())
-	if err != nil || len(entries) != 1 || entries[0].Identity != "company" || entries[0].Err != nil {
-		t.Fatalf("entries = %+v, %v", entries, err)
 	}
 }

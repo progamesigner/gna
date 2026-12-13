@@ -6,10 +6,9 @@ import (
 	"embed"
 	"fmt"
 	"strings"
-	"time"
 )
 
-//go:embed migrations/*.sql
+//go:embed migrations/postgres/*.sql migrations/sqlite/*.sql
 var migrationFiles embed.FS
 
 // A migration moves the schema from version-1 to version inside one transaction. Steps
@@ -29,18 +28,19 @@ var SchemaVersion = migrations[len(migrations)-1].version
 // Any constant works; it only has to be the same for every gna process.
 const migrationLock = 0x676e61
 
-// sqlFile runs a file of `;`-separated statements, with {{id}} set for the dialect.
+// sqlFile runs the dialect's file of `;`-separated statements. Each migration has one
+// file per dialect, under migrations/postgres and migrations/sqlite.
 func sqlFile(name string) func(context.Context, *sql.Tx, *Store) error {
 	return func(ctx context.Context, tx *sql.Tx, s *Store) error {
-		raw, err := migrationFiles.ReadFile("migrations/" + name)
+		dir := "sqlite"
+		if s.postgres {
+			dir = "postgres"
+		}
+		raw, err := migrationFiles.ReadFile("migrations/" + dir + "/" + name)
 		if err != nil {
 			return err
 		}
-		id := "INTEGER PRIMARY KEY"
-		if s.postgres {
-			id = "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
-		}
-		for stmt := range strings.SplitSeq(strings.ReplaceAll(string(raw), "{{id}}", id), ";") {
+		for stmt := range strings.SplitSeq(string(raw), ";") {
 			if lines := strings.TrimSpace(stripComments(stmt)); lines == "" {
 				continue
 			}
@@ -88,14 +88,25 @@ func (s *Store) migrateOne(ctx context.Context) (done bool, err error) {
 			return false, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version INTEGER PRIMARY KEY,
-		applied_at_ms BIGINT NOT NULL
-	)`); err != nil {
+	ledger := `CREATE TABLE IF NOT EXISTS schema_migration (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		version INTEGER NOT NULL CHECK (version >= 1),
+		applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+		CONSTRAINT schema_migration_version_key UNIQUE (version)
+	) STRICT`
+	if s.postgres {
+		ledger = `CREATE TABLE IF NOT EXISTS schema_migration (
+		id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+		version integer NOT NULL CHECK (version >= 1),
+		applied_at timestamptz NOT NULL DEFAULT now(),
+		CONSTRAINT schema_migration_version_key UNIQUE (version)
+	)`
+	}
+	if _, err := tx.ExecContext(ctx, ledger); err != nil {
 		return false, err
 	}
 	var current int
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migration`).Scan(&current); err != nil {
 		return false, err
 	}
 	switch {
@@ -108,8 +119,7 @@ func (s *Store) migrateOne(ctx context.Context) (done bool, err error) {
 	if err := m.up(ctx, tx, s); err != nil {
 		return false, fmt.Errorf("migration %d: %w", m.version, err)
 	}
-	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)`),
-		m.version, time.Now().UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO schema_migration (version) VALUES (?)`), m.version); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {

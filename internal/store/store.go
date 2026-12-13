@@ -1,9 +1,11 @@
-// Package store keeps Gná's state in SQLite or PostgreSQL: per-subscription cursors,
-// reported messages, the event outbox, notices, and encrypted credentials. Only Gná
-// writes here. Queries use the SQL both databases accept, written with `?`.
+// Package store keeps Gná's state in SQLite or PostgreSQL: subscriptions, connectors,
+// per-subscription cursors, reported items, the event outbox, notices, and encrypted
+// credentials. Only Gná writes here. Queries use the SQL both databases accept,
+// written with `?`; the schema is the same in both (migrations/postgres, migrations/sqlite).
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -19,6 +21,13 @@ import (
 	"github.com/progamesigner/gna/internal/secret"
 	"github.com/progamesigner/gna/internal/subscription"
 	_ "modernc.org/sqlite"
+)
+
+var (
+	// ErrNotFound means no row has that key.
+	ErrNotFound = errors.New("store: not found")
+	// ErrConflict means the row changed since it was read (its version moved on).
+	ErrConflict = errors.New("store: changed since read; read it again")
 )
 
 type Store struct {
@@ -83,6 +92,7 @@ func (s *Store) q(query string) string {
 type querier interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 func (s *Store) exec(ctx context.Context, db querier, query string, args ...any) (int64, error) {
@@ -93,70 +103,118 @@ func (s *Store) exec(ctx context.Context, db querier, query string, args ...any)
 	return res.RowsAffected()
 }
 
-// Cursor is the last version of a subscription's source that Gná processed.
+// sqliteTime is how SQLite columns hold a timestamptz: UTC text that sorts by time.
+const sqliteTime = "2006-01-02T15:04:05.000Z"
+
+// ts converts a time for a timestamptz column.
+func (s *Store) ts(t time.Time) any {
+	if s.postgres {
+		return t.UTC()
+	}
+	return t.UTC().Format(sqliteTime)
+}
+
+// stamp scans a timestamptz column from either database; a NULL leaves it zero.
+type stamp struct{ time.Time }
+
+func (t *stamp) Scan(v any) error {
+	switch v := v.(type) {
+	case nil:
+		t.Time = time.Time{}
+	case time.Time:
+		t.Time = v
+	case string:
+		return t.parse(v)
+	case []byte:
+		return t.parse(string(v))
+	default:
+		return fmt.Errorf("store: cannot scan %T as a time", v)
+	}
+	return nil
+}
+
+func (t *stamp) parse(v string) error {
+	parsed, err := time.Parse(time.RFC3339Nano, v)
+	t.Time = parsed
+	return err
+}
+
+// jsonText scans a jsonb column from either database.
+type jsonText []byte
+
+// It is compacted, because PostgreSQL returns jsonb with spaces and SQLite as written.
+func (j *jsonText) Scan(v any) error {
+	var raw []byte
+	switch v := v.(type) {
+	case string:
+		raw = []byte(v)
+	case []byte:
+		raw = v
+	default:
+		return fmt.Errorf("store: cannot scan %T as JSON", v)
+	}
+	var b bytes.Buffer
+	if err := json.Compact(&b, raw); err != nil {
+		return err
+	}
+	*j = b.Bytes()
+	return nil
+}
+
+// Cursor is the last position of a subscription's source that Gná processed.
 type Cursor struct {
-	Identity       string
-	SubscriptionID string
-	Source         string
-	Account        string
-	Filter         string
-	Version        string
+	SubscriptionID int64
+	SpecHash       string
+	Position       string
 	SyncedAt       time.Time
 }
 
-// Matches says whether the cursor still belongs to sub; a changed subscription
+// Matches says whether the cursor still belongs to sub; a changed spec or connector
 // starts over from a fresh baseline.
 func (c *Cursor) Matches(sub subscription.Subscription) bool {
-	return c != nil && c.Identity == sub.Identity && c.Source == sub.Source && c.Account == sub.Account && c.Filter == sub.Filter
+	return c != nil && c.SubscriptionID == sub.ID && c.SpecHash == sub.SpecHash
 }
 
 // Cursor returns the subscription's cursor, or nil before its baseline.
-func (s *Store) Cursor(ctx context.Context, identity, id string) (*Cursor, error) {
-	c := Cursor{Identity: identity, SubscriptionID: id}
-	var ms int64
+func (s *Store) Cursor(ctx context.Context, subscriptionID int64) (*Cursor, error) {
+	c := Cursor{SubscriptionID: subscriptionID}
+	var synced stamp
 	err := s.db.QueryRowContext(ctx,
-		s.q(`SELECT source, account, filter, version, synced_at_ms FROM cursors WHERE identity = ? AND subscription_id = ?`), identity, id,
-	).Scan(&c.Source, &c.Account, &c.Filter, &c.Version, &ms)
+		s.q(`SELECT spec_hash, position, synced_at FROM subscription_cursor WHERE subscription_id = ?`), subscriptionID,
+	).Scan(&c.SpecHash, &c.Position, &synced)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	c.SyncedAt = time.UnixMilli(ms)
+	c.SyncedAt = synced.Time
 	return &c, err
 }
 
-func (s *Store) putCursor(ctx context.Context, db querier, sub subscription.Subscription, version string, at time.Time) error {
-	if err := subscription.ValidateIdentity(sub.Identity); err != nil {
-		return err
-	}
+func (s *Store) putCursor(ctx context.Context, db querier, sub subscription.Subscription, position string, at time.Time) error {
 	_, err := s.exec(ctx, db, `
-		INSERT INTO cursors (identity, subscription_id, source, account, filter, version, synced_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (identity, subscription_id) DO UPDATE SET
-			source = excluded.source, account = excluded.account, filter = excluded.filter,
-			version = excluded.version, synced_at_ms = excluded.synced_at_ms`,
-		sub.Identity, sub.ID, sub.Source, sub.Account, sub.Filter, version, at.UnixMilli())
+		INSERT INTO subscription_cursor (subscription_id, spec_hash, position, synced_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (subscription_id) DO UPDATE SET
+			spec_hash = excluded.spec_hash, position = excluded.position,
+			synced_at = excluded.synced_at, updated_at = excluded.updated_at`,
+		sub.ID, sub.SpecHash, position, s.ts(at), s.ts(at), s.ts(at))
 	return err
 }
 
-func (s *Store) PutCursor(ctx context.Context, sub subscription.Subscription, version string, at time.Time) error {
-	return s.putCursor(ctx, s.db, sub, version, at)
+func (s *Store) PutCursor(ctx context.Context, sub subscription.Subscription, position string, at time.Time) error {
+	return s.putCursor(ctx, s.db, sub, position, at)
 }
 
-func (s *Store) DeleteCursor(ctx context.Context, identity, id string) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM cursors WHERE identity = ? AND subscription_id = ?`, identity, id)
-	return err
-}
-
-func (s *Store) reported(ctx context.Context, db querier, identity, subID, itemID string) (bool, error) {
+func (s *Store) reported(ctx context.Context, db querier, subscriptionID int64, itemID string) (bool, error) {
 	var n int
 	err := db.QueryRowContext(ctx,
-		s.q(`SELECT count(*) FROM reported_items WHERE identity = ? AND subscription_id = ? AND item_id = ?`), identity, subID, itemID,
+		s.q(`SELECT count(*) FROM reported_item WHERE subscription_id = ? AND item_id = ?`), subscriptionID, itemID,
 	).Scan(&n)
 	return n > 0, err
 }
 
 // Reported says whether an item (e.g. a Gmail message) was already part of an event.
-func (s *Store) Reported(ctx context.Context, identity, subID, itemID string) (bool, error) {
-	return s.reported(ctx, s.db, identity, subID, itemID)
+func (s *Store) Reported(ctx context.Context, subscriptionID int64, itemID string) (bool, error) {
+	return s.reported(ctx, s.db, subscriptionID, itemID)
 }
 
 // Change is one item that may be new, inside the object it belongs to (a message in a
@@ -166,21 +224,24 @@ type Change struct {
 	Object string
 }
 
-// Event is what Gná reports: new items in one object, at one source version.
+// Event is what Gná reports: new items in one object, at one source position.
 type Event struct {
-	Identity       string
 	ID             int64
-	SubscriptionID string
+	SubscriptionID int64
+	Identity       string
+	// Subscription is the subscription's slug.
+	Subscription   string
 	Source         string
 	Account        string
 	Trigger        string
 	ObjectID       string
 	ItemIDs        []string
-	Version        string
+	Position       string
 	IdempotencyKey string
 	Status         string
 	Attempts       int
 	LastError      string
+	CreatedAt      time.Time
 }
 
 const (
@@ -191,7 +252,7 @@ const (
 
 // Record stores the unreported changes as events, one per object, and advances the
 // cursor in the same transaction. A replayed range of changes yields no second event.
-func (s *Store) Record(ctx context.Context, sub subscription.Subscription, changes []Change, version string, at time.Time, status string) ([]Event, error) {
+func (s *Store) Record(ctx context.Context, sub subscription.Subscription, changes []Change, position string, at time.Time, status string) ([]Event, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -206,7 +267,7 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 			continue
 		}
 		seen[c.Item] = true
-		done, err := s.reported(ctx, tx, sub.Identity, sub.ID, c.Item)
+		done, err := s.reported(ctx, tx, sub.ID, c.Item)
 		if err != nil {
 			return nil, err
 		}
@@ -223,36 +284,38 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 	for _, object := range objects {
 		ids := byObject[object]
 		e := Event{
-			Identity:       sub.Identity,
 			SubscriptionID: sub.ID,
+			Identity:       sub.Identity,
+			Subscription:   sub.Slug,
 			Source:         sub.Source,
 			Account:        sub.Account,
 			Trigger:        sub.Trigger,
 			ObjectID:       object,
 			ItemIDs:        ids,
-			Version:        version,
+			Position:       position,
 			IdempotencyKey: idempotencyKey(sub, object, ids[len(ids)-1]),
 			Status:         status,
+			CreatedAt:      at,
 		}
 		raw, _ := json.Marshal(ids)
 		if err := tx.QueryRowContext(ctx, s.q(`
-			INSERT INTO events (identity, subscription_id, source, account, trigger_name, object_id, item_ids, version,
-				idempotency_key, status, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`),
-			e.Identity, e.SubscriptionID, e.Source, e.Account, e.Trigger, e.ObjectID, string(raw), e.Version,
-			e.IdempotencyKey, e.Status, at.UnixMilli(),
+			INSERT INTO event (subscription_id, trigger_name, account, object_id, item_ids, position,
+				idempotency_key, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`),
+			e.SubscriptionID, e.Trigger, e.Account, e.ObjectID, string(raw), e.Position,
+			e.IdempotencyKey, e.Status, s.ts(at), s.ts(at),
 		).Scan(&e.ID); err != nil {
 			return nil, err
 		}
 		for _, id := range ids {
 			if _, err := s.exec(ctx, tx,
-				`INSERT INTO reported_items (identity, subscription_id, item_id, object_id, event_id) VALUES (?, ?, ?, ?, ?)`,
-				sub.Identity, sub.ID, id, object, e.ID); err != nil {
+				`INSERT INTO reported_item (subscription_id, event_id, item_id, created_at) VALUES (?, ?, ?, ?)`,
+				sub.ID, e.ID, id, s.ts(at)); err != nil {
 				return nil, err
 			}
 		}
 		events = append(events, e)
 	}
-	if err := s.putCursor(ctx, tx, sub, version, at); err != nil {
+	if err := s.putCursor(ctx, tx, sub, position, at); err != nil {
 		return nil, err
 	}
 	return events, tx.Commit()
@@ -261,14 +324,14 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 // The key comes from the work item (object) and its newest item, never from content,
 // so a replay of the same range of changes gives the same key.
 func idempotencyKey(sub subscription.Subscription, object, newest string) string {
-	return fmt.Sprintf("gna:%s:%s:%s:%s:%s", sub.Identity, sub.Source, sub.ID, object, newest)
+	return fmt.Sprintf("gna:%s:%s:%s:%s:%s", sub.Identity, sub.Source, sub.Slug, object, newest)
 }
 
 func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx, s.q(`
-		SELECT id, identity, subscription_id, source, account, trigger_name, object_id, item_ids, version,
-			idempotency_key, status, attempts, last_error
-		FROM events WHERE `+where+` ORDER BY id`), args...)
+		SELECT e.id, e.subscription_id, s.identity, s.slug, s.source, e.account, e.trigger_name, e.object_id,
+			e.item_ids, e.position, e.idempotency_key, e.status, e.attempts, e.last_error, e.created_at
+		FROM event e JOIN subscription s ON s.id = e.subscription_id WHERE `+where), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -276,30 +339,33 @@ func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event,
 	var out []Event
 	for rows.Next() {
 		var e Event
-		var raw string
-		if err := rows.Scan(&e.ID, &e.Identity, &e.SubscriptionID, &e.Source, &e.Account, &e.Trigger, &e.ObjectID, &raw,
-			&e.Version, &e.IdempotencyKey, &e.Status, &e.Attempts, &e.LastError); err != nil {
+		var items jsonText
+		var created stamp
+		if err := rows.Scan(&e.ID, &e.SubscriptionID, &e.Identity, &e.Subscription, &e.Source, &e.Account, &e.Trigger,
+			&e.ObjectID, &items, &e.Position, &e.IdempotencyKey, &e.Status, &e.Attempts, &e.LastError, &created); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(raw), &e.ItemIDs); err != nil {
+		if err := json.Unmarshal(items, &e.ItemIDs); err != nil {
 			return nil, err
 		}
+		e.CreatedAt = created.Time
 		out = append(out, e)
 	}
 	return out, rows.Err()
 }
 
-func (s *Store) Events(ctx context.Context, identity, subID string) ([]Event, error) {
-	return s.events(ctx, `identity = ? AND subscription_id = ?`, identity, subID)
+func (s *Store) Events(ctx context.Context, subscriptionID int64) ([]Event, error) {
+	return s.events(ctx, `e.subscription_id = ? ORDER BY e.id`, subscriptionID)
 }
 
-func (s *Store) PendingEvents(ctx context.Context, identity, subID string) ([]Event, error) {
-	return s.events(ctx, `identity = ? AND subscription_id = ? AND status = ?`, identity, subID, StatusPending)
+func (s *Store) PendingEvents(ctx context.Context, subscriptionID int64) ([]Event, error) {
+	return s.events(ctx, `e.subscription_id = ? AND e.status = ? ORDER BY e.id`, subscriptionID, StatusPending)
 }
 
 func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
-	_, err := s.exec(ctx, s.db,
-		`UPDATE events SET status = ?, attempts = attempts + 1, last_error = '' WHERE id = ?`, StatusDelivered, id)
+	now := s.ts(time.Now())
+	_, err := s.exec(ctx, s.db, `UPDATE event SET status = ?, attempts = attempts + 1, last_error = '',
+		delivered_at = ?, updated_at = ? WHERE id = ? AND status = ?`, StatusDelivered, now, now, id, StatusPending)
 	return err
 }
 
@@ -308,28 +374,56 @@ func (s *Store) MarkFailed(ctx context.Context, id int64, cause error) error {
 	if len(msg) > 500 {
 		msg = msg[:500]
 	}
-	_, err := s.exec(ctx, s.db, `UPDATE events SET attempts = attempts + 1, last_error = ? WHERE id = ?`, msg, id)
+	_, err := s.exec(ctx, s.db, `UPDATE event SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?`,
+		msg, s.ts(time.Now()), id)
 	return err
 }
 
+const (
+	NoticeSubscriptionPaused = "subscription_paused"
+	NoticeCursorExpired      = "cursor_expired"
+	NoticeConnectorRevoked   = "connector_revoked"
+)
+
+// Notice is something a person should hear about. It concerns one subscription, or one
+// connector for connector_revoked; Identity and Subject come from that row on read.
 type Notice struct {
-	Identity string
-	Kind     string
-	Subject  string
-	Detail   string
+	Kind           string
+	SubscriptionID int64
+	ConnectorID    int64
+	Detail         string
+	// Set on notices read back from the store.
+	Identity, Subject string
+	At                time.Time
 }
 
-// Notice records something Hanhan should hear about and logs it.
-func (s *Store) Notice(ctx context.Context, identity, kind, subject, detail string) error {
-	s.log.Warn("notice", "identity", identity, "kind", kind, "subject", subject, "detail", detail)
-	_, err := s.exec(ctx, s.db,
-		`INSERT INTO notices (identity, kind, subject, detail, created_at_ms) VALUES (?, ?, ?, ?, ?)`,
-		identity, kind, subject, detail, time.Now().UnixMilli())
+func nullID(id int64) any {
+	if id == 0 {
+		return nil
+	}
+	return id
+}
+
+// Notice records n and logs it.
+func (s *Store) Notice(ctx context.Context, n Notice) error {
+	s.log.Warn("notice", "kind", n.Kind, "subscription_id", n.SubscriptionID, "connector_id", n.ConnectorID, "detail", n.Detail)
+	detail := n.Detail
+	if len(detail) > 2000 {
+		detail = detail[:2000]
+	}
+	_, err := s.exec(ctx, s.db, `INSERT INTO notice (kind, subscription_id, connector_id, detail, created_at) VALUES (?, ?, ?, ?, ?)`,
+		n.Kind, nullID(n.SubscriptionID), nullID(n.ConnectorID), detail, s.ts(time.Now()))
 	return err
 }
 
 func (s *Store) Notices(ctx context.Context) ([]Notice, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT identity, kind, subject, detail FROM notices ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT n.kind, COALESCE(n.subscription_id, 0), COALESCE(n.connector_id, 0), n.detail, n.created_at,
+			COALESCE(s.identity, c.identity), COALESCE(s.slug, c.kind || ':' || c.account)
+		FROM notice n
+		LEFT JOIN subscription s ON s.id = n.subscription_id
+		LEFT JOIN connector c ON c.id = n.connector_id
+		ORDER BY n.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -337,9 +431,11 @@ func (s *Store) Notices(ctx context.Context) ([]Notice, error) {
 	var out []Notice
 	for rows.Next() {
 		var n Notice
-		if err := rows.Scan(&n.Identity, &n.Kind, &n.Subject, &n.Detail); err != nil {
+		var at stamp
+		if err := rows.Scan(&n.Kind, &n.SubscriptionID, &n.ConnectorID, &n.Detail, &at, &n.Identity, &n.Subject); err != nil {
 			return nil, err
 		}
+		n.At = at.Time
 		out = append(out, n)
 	}
 	return out, rows.Err()

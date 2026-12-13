@@ -28,13 +28,3 @@ func TestInvalidSettingsAreAllReported(t *testing.T) {
 		}
 	}
 }
-
-func TestSubscriptionsIdentityComesFromEnvironment(t *testing.T) {
-	c, err := Load(envOf(map[string]string{
-		"GNA_SECRET_KEY":             secret.NewKey(),
-		"GNA_SUBSCRIPTIONS_IDENTITY": "company",
-	}))
-	if err != nil || c.SubscriptionsIdentity != "company" {
-		t.Fatalf("identity = %q, %v", c.SubscriptionsIdentity, err)
-	}
-}

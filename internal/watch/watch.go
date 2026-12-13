@@ -56,7 +56,7 @@ type Worker struct {
 func StartWorker(sub subscription.Subscription, tick TickFunc, poll time.Duration, backoff Backoff, log *slog.Logger) *Worker {
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &Worker{
-		sub: sub, tick: tick, poll: poll, backoff: backoff, log: log.With("subscription", sub.ID),
+		sub: sub, tick: tick, poll: poll, backoff: backoff, log: log.With("subscription", sub.Key()),
 		hints: make(chan struct{}, 1), now: make(chan chan result), cancel: cancel, done: make(chan struct{}),
 	}
 	go w.supervise(ctx)

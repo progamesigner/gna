@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,25 +15,37 @@ import (
 	"github.com/progamesigner/gna/internal/subscription"
 )
 
-var sub = subscription.Subscription{Identity: "personal", ID: "billing", Source: "gmail", Account: "me@example.com", Filter: "L", Trigger: "t"}
-
 type grant struct {
 	RefreshToken string `json:"refresh_token"`
+}
+
+func driver(dsn string) string {
+	if strings.HasPrefix(dsn, "postgres") {
+		return "pgx"
+	}
+	return "sqlite"
+}
+
+// rawDB opens dsn without the store, to read or write rows behind its back.
+func rawDB(t *testing.T, dsn string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open(driver(dsn), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if driver(dsn) == "sqlite" {
+		if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return db
 }
 
 // raw reads every stored value of one column, bypassing decryption.
 func raw(t *testing.T, dsn, query string) string {
 	t.Helper()
-	driver := "sqlite"
-	if strings.HasPrefix(dsn, "postgres") {
-		driver = "pgx"
-	}
-	db, err := sql.Open(driver, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	rows, err := db.Query(query)
+	rows, err := rawDB(t, dsn).Query(query)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +71,7 @@ func TestCredentialsAreEncryptedAndSurviveReopen(t *testing.T) {
 		if _, err := db.PutConnector(ctx, "personal", "google", "Me@Example.com", []string{"scope-a"}, grant{"r3fresh"}); err != nil {
 			t.Fatal(err)
 		}
-		stored := raw(t, dsn, "SELECT sealed FROM credentials") + raw(t, dsn, "SELECT sealed FROM connectors")
+		stored := raw(t, dsn, "SELECT sealed FROM credential") + raw(t, dsn, "SELECT sealed_token FROM connector")
 		for _, plain := range []string{"s3cret", "r3fresh"} {
 			if strings.Contains(stored, plain) {
 				t.Fatalf("%q stored in plain text", plain)
@@ -72,7 +85,8 @@ func TestCredentialsAreEncryptedAndSurviveReopen(t *testing.T) {
 			t.Fatalf("token = %+v, %v", g, err)
 		}
 		c, err := db.Connector(ctx, "google:me@example.com")
-		if err != nil || c.Account != "me@example.com" || !slices.Equal(c.Scopes, []string{"scope-a"}) || c.Status != store.ConnectorActive {
+		if err != nil || c.Account != "me@example.com" || !slices.Equal(c.Scopes, []string{"scope-a"}) ||
+			c.Status != store.ConnectorActive || time.Since(c.VerifiedAt) > time.Minute {
 			t.Fatalf("connector = %+v, %v", c, err)
 		}
 	})
@@ -112,7 +126,7 @@ func TestConnectorLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		cs, _ := db.Connectors(ctx)
-		if len(cs) != 2 || cs[0].ID != "google:a@example.com" || cs[0].Status != store.ConnectorRevoked || cs[1].Status != store.ConnectorActive {
+		if len(cs) != 2 || cs[0].Ref() != "google:a@example.com" || cs[0].Status != store.ConnectorRevoked || cs[1].Status != store.ConnectorActive {
 			t.Fatalf("connectors = %+v", cs)
 		}
 		// Re-authorizing replaces the token and makes the connector active again.
@@ -126,11 +140,12 @@ func TestConnectorLifecycle(t *testing.T) {
 		if _ = db.ConnectorToken(ctx, "google:a@example.com", &g); g.RefreshToken != "new" {
 			t.Fatalf("token = %+v", g)
 		}
-		if err := db.DeleteConnector(ctx, "google:a@example.com"); err != nil {
-			t.Fatal(err)
+		if deleted, err := db.RemoveConnector(ctx, "google:a@example.com"); err != nil || !deleted {
+			t.Fatalf("remove = %v, %v", deleted, err)
 		}
+		_, removeAgain := db.RemoveConnector(ctx, "google:a@example.com")
 		for _, err := range []error{
-			db.DeleteConnector(ctx, "google:a@example.com"),
+			removeAgain,
 			db.ConnectorToken(ctx, "google:a@example.com", &g),
 			db.MarkConnector(ctx, "google:nobody", store.ConnectorActive),
 			db.DeleteCredential(ctx, "nothing"),
@@ -143,10 +158,39 @@ func TestConnectorLifecycle(t *testing.T) {
 	})
 }
 
+// A connector that subscriptions refer to loses its token but keeps its row; adding the
+// account again under the same identity brings it back.
+func TestRemovingAReferencedConnectorKeepsItsRow(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		ctx := t.Context()
+		db := storetest.Open(t, dsn)
+		sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+		deleted, err := db.RemoveConnector(ctx, "google:me@example.com")
+		if err != nil || deleted {
+			t.Fatalf("remove = %v, %v", deleted, err)
+		}
+		c, _ := db.Connector(ctx, "google:me@example.com")
+		var g grant
+		if c.Status != store.ConnectorRemoved || !errors.Is(db.ConnectorToken(ctx, c.Ref(), &g), store.ErrNotFound) {
+			t.Fatalf("connector = %+v", c)
+		}
+		if err := db.MarkConnector(ctx, c.Ref(), store.ConnectorActive); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("a verify revived a removed connector: %v", err)
+		}
+		if _, err := db.PutConnector(ctx, "personal", "google", "me@example.com", []string{"s"}, grant{"again"}); err != nil {
+			t.Fatal(err)
+		}
+		if c, _ := db.Connector(ctx, c.Ref()); c.Status != store.ConnectorActive || c.ID != sub.ConnectorID {
+			t.Fatalf("connector = %+v", c)
+		}
+	})
+}
+
 func TestRecordGroupsByObjectAndNeverRepeats(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, dsn string) {
 		ctx := t.Context()
 		db := storetest.Open(t, dsn)
+		sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
 		changes := []store.Change{{Item: "m1", Object: "t1"}, {Item: "m2", Object: "t2"}, {Item: "m3", Object: "t1"}, {Item: "m1", Object: "t1"}}
 		events, err := db.Record(ctx, sub, changes, "100", time.Now(), store.StatusShadow)
 		if err != nil || len(events) != 2 || !slices.Equal(events[0].ItemIDs, []string{"m1", "m3"}) ||
@@ -157,13 +201,17 @@ func TestRecordGroupsByObjectAndNeverRepeats(t *testing.T) {
 		if err != nil || len(again) != 0 {
 			t.Fatalf("replay = %+v, %v", again, err)
 		}
-		if c, _ := db.Cursor(ctx, sub.Identity, sub.ID); c == nil || c.Version != "101" || !c.Matches(sub) {
+		if c, _ := db.Cursor(ctx, sub.ID); c == nil || c.Position != "101" || !c.Matches(sub) {
 			t.Fatalf("cursor = %+v", c)
 		}
 		moved := sub
-		moved.Filter = "other"
-		if c, _ := db.Cursor(ctx, sub.Identity, sub.ID); c.Matches(moved) {
-			t.Fatal("a cursor must not match a subscription with another filter")
+		moved.SpecHash = strings.Repeat("0", 64)
+		if c, _ := db.Cursor(ctx, sub.ID); c.Matches(moved) {
+			t.Fatal("a cursor must not match a subscription with another spec")
+		}
+		stored, _ := db.Events(ctx, sub.ID)
+		if len(stored) != 2 || stored[1].Subscription != "billing" || stored[1].Identity != "personal" || stored[1].Trigger != "t" {
+			t.Fatalf("stored = %+v", stored)
 		}
 	})
 }
@@ -172,6 +220,7 @@ func TestEventDeliveryStatus(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, dsn string) {
 		ctx := t.Context()
 		db := storetest.Open(t, dsn)
+		sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
 		events, _ := db.Record(ctx, sub, []store.Change{{Item: "m1", Object: "t1"}, {Item: "m2", Object: "t2"}}, "1", time.Now(), store.StatusPending)
 		if err := db.MarkFailed(ctx, events[0].ID, errors.New("503")); err != nil {
 			t.Fatal(err)
@@ -179,7 +228,7 @@ func TestEventDeliveryStatus(t *testing.T) {
 		if err := db.MarkDelivered(ctx, events[1].ID); err != nil {
 			t.Fatal(err)
 		}
-		pending, _ := db.PendingEvents(ctx, sub.Identity, sub.ID)
+		pending, _ := db.PendingEvents(ctx, sub.ID)
 		if len(pending) != 1 || pending[0].ID != events[0].ID || pending[0].Attempts != 1 || pending[0].LastError != "503" {
 			t.Fatalf("pending = %+v", pending)
 		}
@@ -202,8 +251,26 @@ func TestConnectorCannotChangeIdentity(t *testing.T) {
 			t.Fatalf("connector = %+v, %v", c, err)
 		}
 		var token grant
-		if err := db.ConnectorToken(ctx, c.ID, &token); err != nil || token.RefreshToken != "original" {
+		if err := db.ConnectorToken(ctx, c.Ref(), &token); err != nil || token.RefreshToken != "original" {
 			t.Fatalf("token = %+v, %v", token, err)
+		}
+	})
+}
+
+// The composite foreign key makes the database itself refuse a subscription that reads
+// another identity's connector, whatever the application checks.
+func TestDatabaseRefusesCrossIdentityConnectors(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		db := storetest.Open(t, dsn)
+		ctx := t.Context()
+		c, err := db.PutConnector(ctx, "personal", "google", "me@example.com", []string{"s"}, grant{"r"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = rawDB(t, dsn).Exec(`INSERT INTO subscription (identity, slug, connector_id, source, spec, spec_version, route_config)
+			VALUES ('company', 'billing', ` + strconv.FormatInt(c.ID, 10) + `, 'gmail', '{"label":"L"}', 1, '{"trigger":"t"}')`)
+		if err == nil {
+			t.Fatal("a company subscription read a personal connector")
 		}
 	})
 }
@@ -212,42 +279,113 @@ func TestIdentitiesHaveSeparateLedgers(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, dsn string) {
 		db := storetest.Open(t, dsn)
 		ctx := t.Context()
+		subs := map[string]subscription.Subscription{}
 		for _, identity := range []string{"personal", "company"} {
-			s := sub
-			s.Identity = identity
+			s := storetest.Subscription(t, db, identity, "billing", identity+"@example.com", "L", "t")
+			subs[identity] = s
 			events, err := db.Record(ctx, s, []store.Change{{Item: "m1", Object: "t1"}}, identity, time.Now(), store.StatusPending)
 			if err != nil || len(events) != 1 || events[0].Identity != identity || events[0].IdempotencyKey != "gna:"+identity+":gmail:billing:t1:m1" {
 				t.Fatalf("events = %+v, %v", events, err)
-			}
-			other := s
-			other.Identity = "unrelated"
-			c, err := db.Cursor(ctx, identity, s.ID)
-			if err != nil || !c.Matches(s) || c.Matches(other) {
-				t.Fatalf("cursor = %+v, %v", c, err)
-			}
-			if done, err := db.Reported(ctx, "unrelated", s.ID, "m1"); err != nil || done {
-				t.Fatalf("other identity reported = %v, %v", done, err)
 			}
 			if again, err := db.Record(ctx, s, []store.Change{{Item: "m1", Object: "t1"}}, identity, time.Now(), store.StatusPending); err != nil || len(again) != 0 {
 				t.Fatalf("replay = %+v, %v", again, err)
 			}
 		}
-		for _, identity := range []string{"personal", "company"} {
-			if c, err := db.Cursor(ctx, identity, sub.ID); err != nil || c == nil || c.Version != identity {
+		if subs["personal"].SpecHash == subs["company"].SpecHash {
+			t.Fatal("two connectors gave one spec hash")
+		}
+		for identity, s := range subs {
+			c, err := db.Cursor(ctx, s.ID)
+			if err != nil || c == nil || c.Position != identity {
 				t.Fatalf("cursor = %+v, %v", c, err)
 			}
-		}
-		if err := db.DeleteCursor(ctx, "personal", sub.ID); err != nil {
-			t.Fatal(err)
-		}
-		if c, err := db.Cursor(ctx, "company", sub.ID); err != nil || c == nil {
-			t.Fatalf("company cursor = %+v, %v", c, err)
-		}
-		for _, identity := range []string{"personal", "company"} {
-			got, err := db.PendingEvents(ctx, identity, sub.ID)
+			got, err := db.PendingEvents(ctx, s.ID)
 			if err != nil || len(got) != 1 || got[0].Identity != identity {
 				t.Fatalf("pending = %+v, %v", got, err)
 			}
+		}
+	})
+}
+
+// Updates are optimistic: a writer that read an older version is refused. Leaving
+// active clears the cursor; archiving frees the slug and keeps the events.
+func TestSubscriptionVersionsAndArchive(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		db := storetest.Open(t, dsn)
+		ctx := t.Context()
+		sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+		if _, err := db.Record(ctx, sub, []store.Change{{Item: "m1", Object: "t1"}}, "1", time.Now(), store.StatusShadow); err != nil {
+			t.Fatal(err)
+		}
+		r, err := db.SubscriptionBySlug(ctx, "personal", "billing")
+		if err != nil || r.Version != 1 || r.ManagedBy != store.ManagedByCLI || r.ConnectorRef != "google:me@example.com" {
+			t.Fatalf("record = %+v, %v", r, err)
+		}
+		stale := r
+		r.Spec, _ = subscription.EncodeSpec("label", "Other")
+		r, err = db.UpdateSubscription(ctx, r)
+		if err != nil || r.Version != 2 {
+			t.Fatalf("update = %+v, %v", r, err)
+		}
+		if _, err := db.UpdateSubscription(ctx, stale); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("stale update = %v", err)
+		}
+		if c, _ := db.Cursor(ctx, sub.ID); c == nil {
+			t.Fatal("a spec change alone must keep the cursor; its hash starts a new baseline")
+		}
+		r.Status = subscription.StatusDisabled
+		if r, err = db.UpdateSubscription(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		if c, _ := db.Cursor(ctx, sub.ID); c != nil {
+			t.Fatalf("disabled kept cursor %+v", c)
+		}
+		if active, _ := db.Subscriptions(ctx, "", subscription.StatusActive); len(active) != 0 {
+			t.Fatalf("active = %+v", active)
+		}
+		r.Status = subscription.StatusArchived
+		if r, err = db.UpdateSubscription(ctx, r); err != nil || r.ArchivedAt.IsZero() {
+			t.Fatalf("archive = %+v, %v", r, err)
+		}
+		if _, err := db.UpdateSubscription(ctx, r); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("an archived subscription changed: %v", err)
+		}
+		if _, err := db.SubscriptionBySlug(ctx, "personal", "billing"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("archived still found: %v", err)
+		}
+		again := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+		if again.ID == sub.ID {
+			t.Fatal("the slug was not freed")
+		}
+		if _, err := db.CreateSubscription(ctx, store.SubscriptionRecord{Identity: "personal", Slug: "billing"}); err == nil {
+			t.Fatal("a second unarchived billing was created")
+		}
+		if events, _ := db.Events(ctx, sub.ID); len(events) != 1 {
+			t.Fatalf("archived events = %+v", events)
+		}
+	})
+}
+
+func TestNoticesNameTheirSubject(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		db := storetest.Open(t, dsn)
+		ctx := t.Context()
+		sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+		for _, n := range []store.Notice{
+			{Kind: store.NoticeSubscriptionPaused, SubscriptionID: sub.ID, Detail: "paused"},
+			{Kind: store.NoticeConnectorRevoked, ConnectorID: sub.ConnectorID, Detail: "revoked"},
+		} {
+			if err := db.Notice(ctx, n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Notice(ctx, store.Notice{Kind: store.NoticeConnectorRevoked, SubscriptionID: sub.ID, Detail: "x"}); err == nil {
+			t.Fatal("a connector notice about a subscription was stored")
+		}
+		ns, err := db.Notices(ctx)
+		if err != nil || len(ns) != 2 || ns[0].Identity != "personal" || ns[0].Subject != "billing" ||
+			ns[1].Subject != "google:me@example.com" || ns[1].At.IsZero() {
+			t.Fatalf("notices = %+v, %v", ns, err)
 		}
 	})
 }

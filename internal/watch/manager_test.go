@@ -3,7 +3,6 @@ package watch_test
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,55 +23,28 @@ const account = "me@example.com"
 
 var quiet = storetest.Quiet
 
-var valid = map[string]string{"id": "billing", "source": "gmail", "account": account, "label": "Label_billing", "trigger": "gmail-billing"}
-
-func note(fields map[string]string) string {
-	var b strings.Builder
-	b.WriteString("---\n")
-	for _, k := range []string{"id", "source", "account", "label", "trigger", "enabled"} {
-		if v, ok := fields[k]; ok {
-			b.WriteString(k + ": " + v + "\n")
-		}
-	}
-	return b.String() + "---\n"
-}
-
-func with(key, value string) map[string]string {
-	m := map[string]string{}
-	for k, v := range valid {
-		m[k] = v
-	}
-	if value == "" {
-		delete(m, key)
-	} else {
-		m[key] = value
-	}
-	return m
-}
-
 type fixture struct {
 	t   *testing.T
 	ctx context.Context
-	dir string
 	db  *store.Store
 	m   *watch.Manager
+	sub subscription.Subscription
 	// unavailable, when set, is why the account cannot be read (e.g. a revoked connector).
 	unavailable atomic.Pointer[error]
 }
 
 // The tick only takes a baseline, which is enough to see that a worker runs.
 func newFixture(t *testing.T) *fixture {
-	dir := t.TempDir()
 	db := storetest.Open(t, filepath.Join(t.TempDir(), "gna.db"))
-	f := &fixture{t: t, ctx: t.Context(), dir: dir, db: db}
+	f := &fixture{t: t, ctx: t.Context(), db: db}
 	tick := func(ctx context.Context, sub subscription.Subscription) (detector.Outcome, error) {
-		if c, _ := db.Cursor(ctx, sub.Identity, sub.ID); c.Matches(sub) {
+		if c, _ := db.Cursor(ctx, sub.ID); c.Matches(sub) {
 			return detector.Outcome{}, nil
 		}
 		return detector.Outcome{Baseline: true}, db.PutCursor(ctx, sub, "1000", time.Now())
 	}
 	f.m = &watch.Manager{
-		Source: subscription.Directory{Path: dir, Identity: "personal"}, FilterKeys: map[string]string{"gmail": "label"},
+		FilterKeys: map[string]string{"gmail": "label"},
 		Check: func(context.Context, subscription.Subscription) error {
 			if err := f.unavailable.Load(); err != nil {
 				return *err
@@ -83,11 +55,19 @@ func newFixture(t *testing.T) *fixture {
 		Poll: time.Hour, Backoff: watch.Backoff{Base: 10 * time.Millisecond, Max: 50 * time.Millisecond}, Log: quiet,
 	}
 	t.Cleanup(f.m.StopAll)
+	f.sub = storetest.Subscription(t, db, "personal", "billing", account, "Label_billing", "gmail-billing")
 	return f
 }
 
-func (f *fixture) write(name string, fields map[string]string) {
-	if err := os.WriteFile(filepath.Join(f.dir, name), []byte(note(fields)), 0o600); err != nil {
+// update changes the billing subscription the way `gna subscription update` would.
+func (f *fixture) update(change func(*store.SubscriptionRecord)) {
+	f.t.Helper()
+	r, err := f.db.SubscriptionBySlug(f.ctx, "personal", "billing")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	change(&r)
+	if _, err := f.db.UpdateSubscription(f.ctx, r); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -102,16 +82,24 @@ func (f *fixture) reload(want ...string) {
 	}
 }
 
-func (f *fixture) waitCursor(label string) {
+// waitCursor waits for a cursor made under the subscription's current spec.
+func (f *fixture) waitCursor() {
 	f.t.Helper()
+	r, err := f.db.SubscriptionBySlug(f.ctx, "personal", "billing")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	sub, err := r.Subscription("label")
+	if err != nil {
+		f.t.Fatal(err)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		c, _ := f.db.Cursor(f.ctx, "personal", "billing")
-		if c != nil && c.Filter == label {
+		if c, _ := f.db.Cursor(f.ctx, sub.ID); c.Matches(sub) {
 			return
 		}
 		if time.Now().After(deadline) {
-			f.t.Fatalf("no cursor with label %s", label)
+			f.t.Fatalf("no cursor for spec %s", r.Spec)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -122,60 +110,23 @@ func (f *fixture) notices() []store.Notice {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	for i := range n {
+		n[i].At = time.Time{}
+	}
 	return n
 }
 
-func TestValidFileStartsAWorker(t *testing.T) {
+func TestActiveSubscriptionStartsAWorker(t *testing.T) {
 	f := newFixture(t)
-	f.write("billing.md", valid)
 	f.reload("billing")
-	f.waitCursor("Label_billing")
+	f.waitCursor()
 	if f.m.Worker("personal", "billing") == nil || !f.m.Hint("personal", "billing") {
 		t.Fatal("worker not running")
 	}
 }
 
-func TestMalformedFileIsDroppedAtOnceWithOneNotice(t *testing.T) {
-	f := newFixture(t)
-	f.write("billing.md", valid)
-	f.reload("billing")
-	f.waitCursor("Label_billing")
-
-	f.write("billing.md", with("trigger", ""))
-	f.reload()
-	if f.m.Worker("personal", "billing") != nil {
-		t.Fatal("worker still running")
-	}
-	if c, _ := f.db.Cursor(f.ctx, "personal", "billing"); c != nil {
-		t.Fatal("cursor kept")
-	}
-	// Reloading with the same problem does not repeat the notice.
-	f.reload()
-	n := f.notices()
-	if len(n) != 1 || n[0] != (store.Notice{Identity: "personal", Kind: "subscription_invalid", Subject: "billing.md", Detail: "missing trigger"}) {
-		t.Fatalf("notices = %+v", n)
-	}
-}
-
-func TestDeletedFileIsDroppedWithANotice(t *testing.T) {
-	f := newFixture(t)
-	f.write("billing.md", valid)
-	f.reload("billing")
-	f.waitCursor("Label_billing")
-
-	if err := os.Remove(filepath.Join(f.dir, "billing.md")); err != nil {
-		t.Fatal(err)
-	}
-	f.reload()
-	n := f.notices()
-	if f.m.Worker("personal", "billing") != nil || len(n) != 1 || n[0].Kind != "subscription_dropped" || n[0].Subject != "billing.md" {
-		t.Fatalf("notices = %+v", n)
-	}
-}
-
 func TestTickNowOnAStoppedWorkerReturns(t *testing.T) {
 	f := newFixture(t)
-	f.write("billing.md", valid)
 	f.reload("billing")
 	w := f.m.Worker("personal", "billing")
 	w.Stop()
@@ -184,68 +135,72 @@ func TestTickNowOnAStoppedWorkerReturns(t *testing.T) {
 	}
 }
 
-func TestDisabledSubscriptionStops(t *testing.T) {
-	f := newFixture(t)
-	f.write("billing.md", valid)
-	f.reload("billing")
-	f.write("billing.md", with("enabled", "false"))
-	f.reload()
-	if f.m.Worker("personal", "billing") != nil {
-		t.Fatal("worker still running")
+func TestDisabledAndArchivedSubscriptionsStop(t *testing.T) {
+	for _, status := range []string{subscription.StatusDisabled, subscription.StatusArchived} {
+		t.Run(status, func(t *testing.T) {
+			f := newFixture(t)
+			f.reload("billing")
+			f.waitCursor()
+			f.update(func(r *store.SubscriptionRecord) { r.Status = status })
+			f.reload()
+			if f.m.Worker("personal", "billing") != nil {
+				t.Fatal("worker still running")
+			}
+			if c, _ := f.db.Cursor(f.ctx, f.sub.ID); c != nil {
+				t.Fatal("cursor kept")
+			}
+			if n := f.notices(); len(n) != 0 {
+				t.Fatalf("notices = %+v", n)
+			}
+		})
 	}
 }
 
-func TestDuplicateIDsAreBothDropped(t *testing.T) {
+// A database that cannot be read must not stop anything or touch a cursor.
+func TestUnreadableDatabaseKeepsWorkers(t *testing.T) {
 	f := newFixture(t)
-	f.write("a.md", valid)
-	f.write("b.md", valid)
-	f.reload()
-	n := f.notices()
-	if len(n) != 2 || n[0].Subject != "a.md" || n[1].Subject != "b.md" || n[0].Detail != "duplicate id billing" {
-		t.Fatalf("notices = %+v", n)
-	}
-}
-
-func TestSourceOutagePausesUntilACompleteReload(t *testing.T) {
-	f := newFixture(t)
-	f.write("billing.md", valid)
 	f.reload("billing")
-	f.waitCursor("Label_billing")
-	if err := os.RemoveAll(f.dir); err != nil {
-		t.Fatal(err)
+	f.waitCursor()
+	gone, cancel := context.WithCancel(f.ctx)
+	cancel()
+	if got := f.m.Reload(gone); !slices.Equal(got, []string{"personal:billing"}) {
+		t.Fatalf("running = %v", got)
 	}
-	f.reload()
-	f.reload()
-	if c, err := f.db.Cursor(f.ctx, "personal", "billing"); err != nil || c == nil {
-		t.Fatalf("lost cursor during outage: %v, %v", c, err)
+	if f.m.Worker("personal", "billing") == nil {
+		t.Fatal("worker stopped")
 	}
-	if n := f.notices(); len(n) != 1 || n[0].Subject != "source" {
-		t.Fatalf("notices = %+v", n)
-	}
-	if err := os.Mkdir(f.dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	f.reload()
-	if c, err := f.db.Cursor(f.ctx, "personal", "billing"); err != nil || c != nil {
-		t.Fatalf("cursor after confirmed deletion: %v, %v", c, err)
+	if c, _ := f.db.Cursor(f.ctx, f.sub.ID); c == nil {
+		t.Fatal("cursor lost")
 	}
 }
 
 func TestChangedSubscriptionRestartsWithFreshBaseline(t *testing.T) {
 	f := newFixture(t)
-	f.write("billing.md", valid)
 	f.reload("billing")
-	f.waitCursor("Label_billing")
-	f.write("billing.md", with("label", "Label_other"))
+	f.waitCursor()
+	f.update(func(r *store.SubscriptionRecord) { r.Spec, _ = subscription.EncodeSpec("label", "Label_other") })
 	f.reload("billing")
-	f.waitCursor("Label_other")
+	f.waitCursor()
+}
+
+// A spec this build cannot read pauses with a notice, like any other reason it cannot run.
+func TestUnreadableSpecPauses(t *testing.T) {
+	f := newFixture(t)
+	f.reload("billing")
+	f.waitCursor()
+	f.update(func(r *store.SubscriptionRecord) { r.Spec = []byte(`{"folder":"x"}`) })
+	f.reload()
+	f.reload()
+	n := f.notices()
+	if f.m.Worker("personal", "billing") != nil || len(n) != 1 || n[0].Kind != store.NoticeSubscriptionPaused || n[0].Subject != "billing" {
+		t.Fatalf("notices = %+v", n)
+	}
 }
 
 func TestUnavailableAccountPausesAndKeepsTheCursor(t *testing.T) {
 	f := newFixture(t)
-	f.write("billing.md", valid)
 	f.reload("billing")
-	f.waitCursor("Label_billing")
+	f.waitCursor()
 
 	revoked := errors.New("connector google:me@example.com is revoked")
 	f.unavailable.Store(&revoked)
@@ -254,11 +209,12 @@ func TestUnavailableAccountPausesAndKeepsTheCursor(t *testing.T) {
 	if f.m.Worker("personal", "billing") != nil {
 		t.Fatal("worker still running")
 	}
-	if c, _ := f.db.Cursor(f.ctx, "personal", "billing"); c == nil {
+	if c, _ := f.db.Cursor(f.ctx, f.sub.ID); c == nil {
 		t.Fatal("a paused subscription must keep its cursor to catch up later")
 	}
 	n := f.notices()
-	if len(n) != 1 || n[0] != (store.Notice{Identity: "personal", Kind: "subscription_paused", Subject: "billing", Detail: revoked.Error()}) {
+	if len(n) != 1 || n[0] != (store.Notice{Kind: store.NoticeSubscriptionPaused, SubscriptionID: f.sub.ID,
+		Detail: revoked.Error(), Identity: "personal", Subject: "billing"}) {
 		t.Fatalf("notices = %+v", n)
 	}
 
@@ -266,21 +222,17 @@ func TestUnavailableAccountPausesAndKeepsTheCursor(t *testing.T) {
 	f.reload("billing")
 }
 
-func TestForeignConnectorPausesSubscriptionWithoutTicking(t *testing.T) {
+func TestRemovedConnectorPausesSubscriptionWithoutTicking(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, dsn string) {
 		db := storetest.Open(t, dsn)
 		ctx := t.Context()
-		if _, err := db.PutConnector(ctx, "company", "google", account, []string{gmail.ScopeMetadata}, struct{}{}); err != nil {
-			t.Fatal(err)
-		}
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "billing.md"), []byte(note(valid)), 0o600); err != nil {
+		storetest.Subscription(t, db, "personal", "billing", account, "L", "t")
+		if _, err := db.RemoveConnector(ctx, store.ConnectorRef("google", account)); err != nil {
 			t.Fatal(err)
 		}
 		google := &connector.Google{Store: db}
 		var ticks atomic.Int64
 		m := &watch.Manager{
-			Source:     subscription.Directory{Path: dir, Identity: "personal"},
 			FilterKeys: map[string]string{"gmail": "label"}, Store: db, Log: quiet,
 			Check: func(ctx context.Context, sub subscription.Subscription) error {
 				return google.Check(ctx, sub.Identity, sub.Account, []string{gmail.ScopeMetadata})
@@ -298,11 +250,11 @@ func TestForeignConnectorPausesSubscriptionWithoutTicking(t *testing.T) {
 			}
 		}
 		if m.Worker("personal", "billing") != nil || ticks.Load() != 0 {
-			t.Fatal("foreign subscription started a worker")
+			t.Fatal("subscription without a connector started a worker")
 		}
 		notices, err := db.Notices(ctx)
-		if err != nil || len(notices) != 1 || notices[0].Identity != "personal" || notices[0].Kind != "subscription_paused" ||
-			!strings.Contains(notices[0].Detail, "personal") || !strings.Contains(notices[0].Detail, "company") {
+		if err != nil || len(notices) != 1 || notices[0].Identity != "personal" || notices[0].Kind != store.NoticeSubscriptionPaused ||
+			!strings.Contains(notices[0].Detail, "removed") {
 			t.Fatalf("notices = %+v, %v", notices, err)
 		}
 	})

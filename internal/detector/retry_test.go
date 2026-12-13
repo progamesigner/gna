@@ -67,7 +67,7 @@ func TestPanicInTickBacksOffInsteadOfKillingTheWorker(t *testing.T) {
 		}
 		return detector.Outcome{}, nil
 	}
-	w := watch.StartWorker(subscription.Subscription{Identity: "personal", ID: "x"}, tick, time.Hour, watch.Backoff{Base: time.Millisecond, Max: 5 * time.Millisecond}, quiet)
+	w := watch.StartWorker(subscription.Subscription{Identity: "personal", Slug: "x"}, tick, time.Hour, watch.Backoff{Base: time.Millisecond, Max: 5 * time.Millisecond}, quiet)
 	defer w.Stop()
 	eventually(t, "recovery", func() bool {
 		_, err := w.TickNow(t.Context())

@@ -10,25 +10,22 @@ Gná resyncs the label.
 
 Without a Huginn sink, Gná runs in Shadow mode: it records events and sends
 nothing. With a sink, it delivers events to Huginn using an idempotency key.
-SQLite or PostgreSQL stores cursors, reported items and events so a replay or
-restart does not report old mail again.
+SQLite or PostgreSQL stores subscriptions, cursors, reported items and events so a
+replay or restart does not report old mail again.
 
-Subscriptions are Markdown files in a local directory. Gná reloads them and
-checks connector access regularly. A missing or malformed subscription is dropped.
+Subscriptions live in Gná's own database and are managed with `gna subscription`.
+Gná reloads them and checks connector access regularly.
 
 ## Setup
 
 Gná is a single Go binary (`cmd/gna`). OAuth client secrets, connector tokens
 and sink tokens are stored in the database, encrypted with AES-256-GCM. The
-environment sets the database location, encryption key, subscription directory,
-its identity and polling intervals.
+environment sets the database location, encryption key and polling intervals.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GNA_DATABASE_URL` | `/data/gna.db` | A SQLite path, or a `postgres://` URL |
 | `GNA_SECRET_KEY` | required | 32 bytes in base64; make one with `gna key generate` and keep it in a secret |
-| `GNA_SUBSCRIPTIONS_IDENTITY` | required for `serve` | Identity that owns this subscription directory; matches `^[a-z0-9][a-z0-9_-]{0,63}$` |
-| `GNA_SUBSCRIPTIONS_DIR` | `/config/subscriptions` | One `*.md` file per subscription |
 | `GNA_POLL_INTERVAL` | `5m` | Catch-up poll per subscription |
 | `GNA_RELOAD_INTERVAL` | `1m` | How often subscriptions and connectors are re-checked |
 
@@ -44,8 +41,9 @@ gna google client set --id CLIENT_ID          # asks for the client secret
 gna connector add google --identity personal --account me@example.com --scope gmail.metadata
 gna connector list
 gna connector verify                          # refreshes each token, checks account and scopes
+gna subscription add --identity personal --slug billing --account me@example.com \
+  --label Label_123 --trigger gmail-billing   # a Gmail label id; gmail.metadata cannot search with q
 gna sink set huginn --url https://huginn.example  # asks for the trigger token; omit for Shadow mode
-export GNA_SUBSCRIPTIONS_IDENTITY=personal
 gna serve
 ```
 
@@ -57,29 +55,36 @@ revoked. Its subscriptions pause and keep their cursor, and they catch up after
 `connector add` runs again.
 
 Each connector belongs to one identity. Re-authorizing an account under another
-identity fails. Subscriptions inherit their identity from the configured directory;
-an `identity` frontmatter key is rejected. A subscription can only read a connector
-owned by the same identity. A subscription that references a connector owned by
-another identity pauses and records a notice. Events include the trusted identity
-and account. Huginn receives the identity in `context.identity` and
-`correlation.identity`, with the account in `context.account`.
+identity fails. A subscription can only read a connector owned by its own
+identity: the database refuses anything else with a composite foreign key. Events
+include the identity and account. Huginn receives the identity in
+`context.identity` and `correlation.identity`, with the account in
+`context.account`. `connector remove` deletes a connector nothing refers to;
+otherwise it erases the token and keeps the row, and its subscriptions pause.
 
-A subscription is a Markdown note with frontmatter. `source` names what it
-watches; each source declares its own filter key (Gmail's is `label`). Unknown
-keys, an unknown source, a duplicate `id` within one identity or a missing file
-drop the subscription at once and record a notice.
+### Subscriptions
 
-```markdown
----
-id: billing
-source: gmail
-account: me@example.com
-label: Label_123        # a Gmail label id; gmail.metadata cannot search with q
-trigger: gmail-billing  # Huginn trigger name
-enabled: true
----
-Free text for people.
+A subscription is named `IDENTITY:SLUG`. `--source` names what it watches (only
+`gmail` for now); each source has its own filter flag, Gmail's is `--label`.
+
+```sh
+gna subscription list [--identity personal] [--all]
+gna subscription update personal:billing --label Label_456 --if-version 1
+gna subscription disable personal:billing      # stops it and clears its cursor
+gna subscription enable personal:billing       # takes a fresh baseline
+gna subscription archive personal:billing      # final; keeps its events, frees the slug
 ```
+
+Every change bumps the subscription's `version`. With `--if-version`, a change
+fails if someone else changed the subscription first. Changing the label,
+account or source spec starts a fresh baseline on the next tick. An active
+subscription that cannot run (no active connector, a missing scope) pauses with
+one notice and keeps its cursor, so it catches up once the problem is fixed.
+
+The schema follows one design in both databases (`internal/store/migrations`):
+singular table names, an `id` identity key, business keys as named unique
+constraints, `timestamptz` and `jsonb` columns (text with checks in SQLite), and a
+CHECK on every status column.
 
 Run the tests with `go test ./...`. They use a fake Google server and a fake
 Huginn; nothing calls Google or a real Huginn. Store and detection tests run on

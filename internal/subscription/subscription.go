@@ -1,181 +1,148 @@
-// Package subscription reads what Gná should watch: one source (e.g. Gmail) on one
-// account, narrowed by a source-specific filter, signalled to one Huginn trigger. A
+// Package subscription defines what Gná watches: one source (e.g. Gmail) on one
+// connector's account, narrowed by a source-specific spec, signalled to one Huginn
+// trigger. Subscriptions live in Gná's database; this package validates them. A
 // subscription grants no effect.
 package subscription
 
 import (
 	"bytes"
-	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
-	"strings"
-
-	"go.yaml.in/yaml/v3"
+	"strconv"
 )
 
+// SpecVersion is the shape of spec this build writes and reads.
+const SpecVersion = 1
+
+const (
+	StatusActive   = "active"
+	StatusDisabled = "disabled"
+	StatusArchived = "archived"
+)
+
+// Subscription is one runnable subscription, as the detector and sources use it.
 type Subscription struct {
+	// ID is the database row id.
+	ID       int64
 	Identity string
-	ID       string
-	Source   string
-	Account  string
-	// What the source watches inside the account, e.g. a Gmail label id.
+	// Slug is the subscription's name, unique within its identity among unarchived rows.
+	Slug        string
+	Source      string
+	ConnectorID int64
+	// Account is the connector's account, e.g. a Gmail address.
+	Account string
+	// Filter is what the source watches inside the account, e.g. a Gmail label id.
 	Filter  string
 	Trigger string
+	// SpecHash fingerprints what the cursor depends on; a change starts a fresh baseline.
+	SpecHash string
 }
 
-// ErrDisabled marks a valid record with `enabled: false`.
-var ErrDisabled = errors.New("subscription is disabled")
+func (s Subscription) Key() string { return s.Identity + ":" + s.Slug }
 
 var slug = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
-func ValidateIdentity(identity string) error {
-	if !slug.MatchString(identity) {
-		return fmt.Errorf("identity must match %s", slug)
+// ValidateSlug checks identities, subscription slugs and trigger names.
+func ValidateSlug(name string) error {
+	if !slug.MatchString(name) {
+		return fmt.Errorf("must match %s", slug)
 	}
 	return nil
 }
 
-func (s Subscription) Key() string { return s.Identity + ":" + s.ID }
-
-var fields = []string{"id", "source", "account", "trigger", "enabled"}
-
-// Keys that Obsidian or Muninn add to every note.
-var ignored = []string{"title", "tags", "description", "created", "updated", "aliases"}
-
-// FromMap validates decoded frontmatter. filterKeys maps each known source to the key
-// that holds its filter, e.g. "gmail" to "label".
-func FromMap(m map[string]any, filterKeys map[string]string) (Subscription, error) {
-	var s Subscription
-	var err error
-	if s.Source, err = stringField(m, "source"); err != nil {
-		return Subscription{}, err
+func ValidateIdentity(identity string) error {
+	if err := ValidateSlug(identity); err != nil {
+		return fmt.Errorf("identity %w", err)
 	}
-	filterKey, ok := filterKeys[s.Source]
-	if !ok {
-		return Subscription{}, fmt.Errorf("unknown source %s", s.Source)
-	}
-	var unknown []string
-	for k := range m {
-		if k != filterKey && !slices.Contains(fields, k) && !slices.Contains(ignored, k) {
-			unknown = append(unknown, k)
-		}
-	}
-	if len(unknown) > 0 {
-		sort.Strings(unknown)
-		return Subscription{}, fmt.Errorf("unknown keys: %s", strings.Join(unknown, ", "))
-	}
-	if s.ID, err = slugField(m, "id"); err != nil {
-		return Subscription{}, err
-	}
-	if s.Account, err = stringField(m, "account"); err != nil {
-		return Subscription{}, err
-	}
-	s.Account = strings.ToLower(s.Account)
-	if s.Filter, err = stringField(m, filterKey); err != nil {
-		return Subscription{}, err
-	}
-	if s.Trigger, err = slugField(m, "trigger"); err != nil {
-		return Subscription{}, err
-	}
-	switch enabled := m["enabled"].(type) {
-	case nil, bool:
-		if enabled == false {
-			return s, ErrDisabled
-		}
-	default:
-		return Subscription{}, errors.New("enabled must be true or false")
-	}
-	return s, nil
+	return nil
 }
 
-func stringField(m map[string]any, key string) (string, error) {
-	switch v := m[key].(type) {
-	case nil:
-		return "", fmt.Errorf("missing %s", key)
-	case string:
-		if v != "" {
-			return v, nil
-		}
-	}
-	return "", fmt.Errorf("%s must be a non-empty string", key)
+// Route is the stored route_config: where a subscription's events go.
+type Route struct {
+	Trigger string `json:"trigger"`
 }
 
-func slugField(m map[string]any, key string) (string, error) {
-	v, err := stringField(m, key)
-	if err == nil && !slug.MatchString(v) {
-		err = fmt.Errorf("%s must match %s", key, slug)
+// EncodeSpec builds the stored spec for a source whose filter lives under filterKey,
+// e.g. {"label": "Label_1"} for Gmail.
+func EncodeSpec(filterKey, filter string) (json.RawMessage, error) {
+	if filter == "" {
+		return nil, fmt.Errorf("%s must be non-empty", filterKey)
 	}
-	return v, err
+	return json.Marshal(map[string]string{filterKey: filter})
 }
 
-var frontmatter = regexp.MustCompile(`(?s)\A---\r?\n(.*?)\r?\n---(?:\r?\n|\z)`)
-
-// Frontmatter decodes the YAML block at the top of a Markdown note, the format Muninn
-// and Obsidian use. The body is for people and is ignored.
-func Frontmatter(text []byte) (map[string]any, error) {
-	match := frontmatter.FindSubmatch(text)
-	if match == nil {
-		return nil, errors.New("no frontmatter block")
+// DecodeSpec reads the filter back; the spec must hold exactly filterKey.
+func DecodeSpec(spec json.RawMessage, version int, filterKey string) (string, error) {
+	if version != SpecVersion {
+		return "", fmt.Errorf("spec version %d is not supported (want %d)", version, SpecVersion)
 	}
-	var node yaml.Node
-	if err := yaml.NewDecoder(bytes.NewReader(match[1])).Decode(&node); err != nil {
-		return nil, fmt.Errorf("invalid YAML: %w", err)
+	var m map[string]string
+	if err := json.Unmarshal(spec, &m); err != nil {
+		return "", fmt.Errorf("spec: %w", err)
 	}
-	if len(node.Content) != 1 || node.Content[0].Kind != yaml.MappingNode {
-		return nil, errors.New("frontmatter must be a mapping")
+	if len(m) != 1 || m[filterKey] == "" {
+		return "", fmt.Errorf("spec must hold only a non-empty %q", filterKey)
 	}
-	var m map[string]any
-	if err := node.Decode(&m); err != nil {
-		return nil, fmt.Errorf("invalid YAML: %w", err)
-	}
-	return m, nil
+	return m[filterKey], nil
 }
 
-// Entry is one record a source found. Err is set when the record cannot be read.
-type Entry struct {
-	// Identity comes from the trusted source location, never from frontmatter.
-	Identity string
-	Ref      string
-	Fields   map[string]any
-	Err      error
+func EncodeRoute(trigger string) (json.RawMessage, error) {
+	if err := ValidateSlug(trigger); err != nil {
+		return nil, fmt.Errorf("trigger %w", err)
+	}
+	return json.Marshal(Route{Trigger: trigger})
 }
 
-// Source is a swappable home for subscriptions: a local directory, Muninn notes,
-// Notion. An error from List means the source itself is unreachable.
-type Source interface {
-	List(ctx context.Context) ([]Entry, error)
+func DecodeRoute(raw json.RawMessage) (Route, error) {
+	var r Route
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return Route{}, fmt.Errorf("route_config: %w", err)
+	}
+	if err := ValidateSlug(r.Trigger); err != nil {
+		return Route{}, fmt.Errorf("route_config trigger %w", err)
+	}
+	return r, nil
 }
 
-// Directory keeps subscriptions as `*.md` files with frontmatter in one directory.
-type Directory struct {
-	Path     string
-	Identity string
-}
-
-func (d Directory) List(context.Context) ([]Entry, error) {
-	files, err := os.ReadDir(d.Path)
+// SpecHash fingerprints the source, the connector and the spec. A cursor taken under
+// another hash belongs to a different watch and is not reused.
+func SpecHash(source string, connectorID int64, spec json.RawMessage, version int) (string, error) {
+	var canonical any
+	if err := json.Unmarshal(spec, &canonical); err != nil {
+		return "", err
+	}
+	body, err := json.Marshal(canonical) // maps marshal with sorted keys
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	var entries []Entry
-	for _, f := range files {
-		if f.IsDir() || !strings.HasSuffix(f.Name(), ".md") {
-			continue
-		}
-		e := Entry{Identity: d.Identity, Ref: f.Name()}
-		text, err := os.ReadFile(filepath.Join(d.Path, f.Name()))
-		if err == nil {
-			e.Fields, err = Frontmatter(text)
-		} else {
-			err = fmt.Errorf("cannot read: %w", err)
-		}
-		e.Err = err
-		entries = append(entries, e)
+	h := sha256.New()
+	for _, part := range []string{source, strconv.FormatInt(connectorID, 10), strconv.Itoa(version), string(body)} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
 	}
-	return entries, nil
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ErrUnknownSource marks a source this build cannot watch.
+var ErrUnknownSource = errors.New("unknown source")
+
+// FilterKey returns the spec key of a known source.
+func FilterKey(filterKeys map[string]string, source string) (string, error) {
+	key, ok := filterKeys[source]
+	if !ok {
+		known := make([]string, 0, len(filterKeys))
+		for k := range filterKeys {
+			known = append(known, k)
+		}
+		slices.Sort(known)
+		return "", fmt.Errorf("%w %q (known: %v)", ErrUnknownSource, source, known)
+	}
+	return key, nil
 }

@@ -65,7 +65,7 @@ func TestShadowModeRecordsAndSendsNothing(t *testing.T) {
 
 		got := e.events()
 		if len(got) != 1 || got[0].Status != store.StatusShadow || got[0].Account != "me@example.com" ||
-			got[0].ObjectID != "thread-a" || got[0].Version == "" || len(got[0].ItemIDs) != 1 {
+			got[0].ObjectID != "thread-a" || got[0].Position == "" || len(got[0].ItemIDs) != 1 {
 			t.Fatalf("events = %+v", got)
 		}
 		if r := h.requests(); len(r) != 0 {

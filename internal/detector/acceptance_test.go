@@ -40,10 +40,9 @@ func each(t *testing.T, f func(e *env)) {
 			ctx:   t.Context(),
 			gmail: fakegmail.New(t),
 			dsn:   dsn,
-			sub: subscription.Subscription{Identity: "personal", ID: "billing", Source: "gmail", Account: "me@example.com",
-				Filter: label, Trigger: "gmail-billing"},
 		}
 		e.open()
+		e.sub = storetest.Subscription(t, e.db, "personal", "billing", "me@example.com", label, "gmail-billing")
 		f(e)
 	})
 }
@@ -73,7 +72,7 @@ func (e *env) tick(want detector.Outcome) {
 
 func (e *env) events() []store.Event {
 	e.t.Helper()
-	events, err := e.db.Events(e.ctx, e.sub.Identity, e.sub.ID)
+	events, err := e.db.Events(e.ctx, e.sub.ID)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -94,7 +93,7 @@ func (e *env) worker(poll time.Duration) *watch.Worker {
 	return w
 }
 
-func (e *env) hasCursor() bool { c, _ := e.db.Cursor(e.ctx, e.sub.Identity, e.sub.ID); return c != nil }
+func (e *env) hasCursor() bool { c, _ := e.db.Cursor(e.ctx, e.sub.ID); return c != nil }
 
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
@@ -251,13 +250,13 @@ func TestReplayedHistoryRangeReportsNothing(t *testing.T) {
 	each(t, func(e *env) {
 		t := e.t
 		e.tick(baseline)
-		c, _ := e.db.Cursor(e.ctx, e.sub.Identity, e.sub.ID)
+		c, _ := e.db.Cursor(e.ctx, e.sub.ID)
 		e.gmail.Add("thread-a", []string{label}, time.Time{})
 		e.gmail.Add("thread-b", []string{label}, time.Time{})
 		e.tick(events(2))
 
 		// A crash before the cursor advanced: the same range is read again.
-		if err := e.db.PutCursor(e.ctx, e.sub, c.Version, time.Now()); err != nil {
+		if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		e.tick(events(0))

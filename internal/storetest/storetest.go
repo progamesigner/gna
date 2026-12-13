@@ -5,6 +5,7 @@ package storetest
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/progamesigner/gna/internal/secret"
 	"github.com/progamesigner/gna/internal/store"
+	"github.com/progamesigner/gna/internal/subscription"
 )
 
 var Quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -79,4 +81,39 @@ func Each(t *testing.T, f func(t *testing.T, dsn string)) {
 	for _, b := range Backends() {
 		t.Run(b.Name, func(t *testing.T) { f(t, b.DSN(t)) })
 	}
+}
+
+// Subscription stores an active Gmail subscription watching label, with an active
+// connector for account owned by identity (added if missing), and returns what the
+// detector runs.
+func Subscription(t *testing.T, db *store.Store, identity, slug, account, label, trigger string) subscription.Subscription {
+	t.Helper()
+	ctx := t.Context()
+	c, err := db.Connector(ctx, store.ConnectorRef("google", account))
+	if errors.Is(err, store.ErrNotFound) {
+		c, err = db.PutConnector(ctx, identity, "google", account,
+			[]string{"https://www.googleapis.com/auth/gmail.metadata"}, map[string]string{"refresh_token": "r"})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := subscription.EncodeSpec("label", label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, err := subscription.EncodeRoute(trigger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := db.CreateSubscription(ctx, store.SubscriptionRecord{Identity: identity, Slug: slug, ConnectorID: c.ID,
+		Source: "gmail", Spec: spec, SpecVersion: subscription.SpecVersion, RouteConfig: route,
+		Status: subscription.StatusActive, ManagedBy: store.ManagedByCLI})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := r.Subscription("label")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
 }

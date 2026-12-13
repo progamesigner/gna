@@ -41,13 +41,17 @@ const usage = `Usage: gna <command>
   google client set --id ID               store the Google OAuth client; reads the secret from stdin
   connector add google --identity NAME --account EMAIL [--scope gmail.metadata]... [--listen 127.0.0.1:PORT]
   connector list
-  connector verify [ID]...                check every connector, or the ones named
-  connector remove ID
+  connector verify [REF]...               check every connector, or the ones named (e.g. google:me@example.com)
+  connector remove REF
+  subscription add --identity NAME --slug NAME --account EMAIL --label LABEL --trigger NAME [--disabled]
+  subscription list [--identity NAME] [--all]
+  subscription update IDENTITY:SLUG [--account EMAIL] [--label LABEL] [--trigger NAME] [--if-version N]
+  subscription enable|disable|archive IDENTITY:SLUG [--if-version N]
   sink set huginn --url URL               store the Huginn sink; reads the trigger token from stdin
   sink remove huginn                      back to Shadow mode
 
 Environment: GNA_DATABASE_URL (SQLite path or postgres:// URL), GNA_SECRET_KEY, and for
-serve GNA_SUBSCRIPTIONS_IDENTITY, GNA_SUBSCRIPTIONS_DIR, GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL.
+serve GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL.
 `
 
 func main() {
@@ -88,6 +92,14 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return app.connectorVerify(ctx, rest, out)
 	case "connector remove":
 		return app.connectorRemove(ctx, rest, out)
+	case "subscription add":
+		return app.subscriptionAdd(ctx, rest, out)
+	case "subscription list":
+		return app.subscriptionList(ctx, rest, out)
+	case "subscription update":
+		return app.subscriptionUpdate(ctx, rest, out)
+	case "subscription enable", "subscription disable", "subscription archive":
+		return app.subscriptionSetStatus(ctx, args[1], rest, out)
 	case "sink set":
 		return app.sinkSet(ctx, rest, in, out)
 	case "sink remove":
@@ -101,6 +113,8 @@ type app struct {
 	db     *store.Store
 	google *connector.Google
 	log    *slog.Logger
+	// gmailURL is Gmail's API endpoint; tests point it at a fake.
+	gmailURL string
 }
 
 func open(ctx context.Context) (*app, error) {
@@ -114,41 +128,41 @@ func open(ctx context.Context) (*app, error) {
 		return nil, err
 	}
 	hc := &http.Client{Timeout: 60 * time.Second}
-	return &app{cfg: cfg, db: db, google: &connector.Google{Store: db, HTTP: hc}, log: log}, nil
+	return &app{cfg: cfg, db: db, google: &connector.Google{Store: db, HTTP: hc}, log: log,
+		gmailURL: "https://gmail.googleapis.com"}, nil
 }
 
-func serve(ctx context.Context) error {
-	if err := subscription.ValidateIdentity(os.Getenv("GNA_SUBSCRIPTIONS_IDENTITY")); err != nil {
-		return fmt.Errorf("GNA_SUBSCRIPTIONS_IDENTITY: %w", err)
-	}
-	a, err := open(ctx)
-	if err != nil {
-		return err
-	}
-	defer a.db.Close()
-	hc := a.google.HTTP
-	gm := &gmail.Source{
-		Client: func(account string) *gmail.Client {
-			tokens := a.google.Tokens(account)
-			return &gmail.Client{BaseURL: "https://gmail.googleapis.com", HTTP: hc,
-				Token: tokens.Token, Invalidate: tokens.Invalidate, Retries: 3}
-		},
-		Store: a.db, ResyncSkew: a.cfg.ResyncSkew, MaxResyncPages: 10,
-	}
-	sources := map[string]source.Source{gm.Name(): gm}
-	filterKeys := map[string]string{}
+func (a *app) gmailClient(account string) *gmail.Client {
+	tokens := a.google.Tokens(account)
+	return &gmail.Client{BaseURL: a.gmailURL, HTTP: a.google.HTTP,
+		Token: tokens.Token, Invalidate: tokens.Invalidate, Retries: 3}
+}
+
+// sources are the kinds of system this build can watch, by subscription source name.
+func (a *app) sources() map[string]source.Source {
+	gm := &gmail.Source{Client: a.gmailClient, Store: a.db, ResyncSkew: a.cfg.ResyncSkew, MaxResyncPages: 10}
+	return map[string]source.Source{gm.Name(): gm}
+}
+
+func filterKeys(sources map[string]source.Source) map[string]string {
+	keys := map[string]string{}
 	for name, s := range sources {
-		filterKeys[name] = s.FilterKey()
+		keys[name] = s.FilterKey()
 	}
+	return keys
+}
+
+// pipeline wires the detector and a manager that is not running yet.
+func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
+	sources := a.sources()
 	d := &detector.Detector{
 		Sources: sources,
 		Store:   a.db,
-		Sink:    huginn.FromStore(a.db, hc),
+		Sink:    huginn.FromStore(a.db, a.google.HTTP),
 		Log:     a.log,
 	}
 	m := &watch.Manager{
-		Source:     subscription.Directory{Path: a.cfg.SubscriptionsDir, Identity: a.cfg.SubscriptionsIdentity},
-		FilterKeys: filterKeys,
+		FilterKeys: filterKeys(sources),
 		Check: func(ctx context.Context, sub subscription.Subscription) error {
 			s := sources[sub.Source]
 			if s.Connector() != connector.KindGoogle {
@@ -162,7 +176,17 @@ func serve(ctx context.Context) error {
 		Backoff: watch.Backoff{Base: a.cfg.BackoffBase, Max: a.cfg.BackoffMax},
 		Log:     a.log,
 	}
-	a.log.Info("gna started", "subscriptions", a.cfg.SubscriptionsDir)
+	return m, d
+}
+
+func serve(ctx context.Context) error {
+	a, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	defer a.db.Close()
+	m, _ := a.pipeline()
+	a.log.Info("gna started")
 	m.Run(ctx, a.cfg.ReloadInterval)
 	return nil
 }
@@ -224,9 +248,9 @@ func (a *app) connectorList(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tIDENTITY\tSTATUS\tVERIFIED\tSCOPES")
+	fmt.Fprintln(w, "CONNECTOR\tIDENTITY\tSTATUS\tVERIFIED\tSCOPES")
 	for _, c := range cs {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", c.ID, c.Identity, c.Status, c.VerifiedAt.Format(time.RFC3339), shortScopes(c.Scopes))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", c.Ref(), c.Identity, c.Status, c.VerifiedAt.Format(time.RFC3339), shortScopes(c.Scopes))
 	}
 	return w.Flush()
 }
@@ -246,7 +270,9 @@ func (a *app) connectorVerify(ctx context.Context, ids []string, out io.Writer) 
 			return err
 		}
 		for _, c := range cs {
-			ids = append(ids, c.ID)
+			if c.Status != store.ConnectorRemoved {
+				ids = append(ids, c.Ref())
+			}
 		}
 	}
 	var failed []error
@@ -268,14 +294,20 @@ func (a *app) connectorVerify(ctx context.Context, ids []string, out io.Writer) 
 	return nil
 }
 
-func (a *app) connectorRemove(ctx context.Context, ids []string, out io.Writer) error {
-	if len(ids) != 1 {
-		return errors.New("usage: gna connector remove ID")
+func (a *app) connectorRemove(ctx context.Context, refs []string, out io.Writer) error {
+	if len(refs) != 1 {
+		return errors.New("usage: gna connector remove REF")
 	}
-	if err := a.db.DeleteConnector(ctx, ids[0]); err != nil {
+	deleted, err := a.db.RemoveConnector(ctx, refs[0])
+	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Removed %s. Revoke Gná's access in the account too: https://myaccount.google.com/permissions\n", ids[0])
+	if deleted {
+		fmt.Fprintf(out, "Removed %s.", refs[0])
+	} else {
+		fmt.Fprintf(out, "Removed %s's token; its row stays because subscriptions or notices refer to it.", refs[0])
+	}
+	fmt.Fprintln(out, " Revoke Gná's access in the account too: https://myaccount.google.com/permissions")
 	return nil
 }
 

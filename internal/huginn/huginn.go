@@ -66,16 +66,16 @@ type Context struct {
 func PayloadFor(e store.Event) Payload {
 	return Payload{
 		Prompt: fmt.Sprintf("%s: %d new item(s) in %s for %s (subscription %s).",
-			e.Source, len(e.ItemIDs), e.ObjectID, e.Account, e.SubscriptionID),
+			e.Source, len(e.ItemIDs), e.ObjectID, e.Account, e.Subscription),
 		Correlation: map[string]string{"identity": e.Identity, "source": e.Source, "object_id": e.ObjectID},
 		Context: Context{
 			Identity:     e.Identity,
 			Source:       e.Source,
-			Subscription: e.SubscriptionID,
+			Subscription: e.Subscription,
 			Account:      e.Account,
 			ObjectID:     e.ObjectID,
 			ItemIDs:      e.ItemIDs,
-			Version:      e.Version,
+			Version:      e.Position,
 		},
 	}
 }
