@@ -146,29 +146,32 @@ MCP proxy:
 | `update_subscription`, `set_subscription_status` | change one; needs the `version` read |
 | `list_events`, `list_notices` | what the identity's subscriptions recorded |
 
-Every tool takes an `identity` and sees only that identity's rows. Huginn sets it
-with `inject` or `bind`, so the agent never chooses it. Gná also checks it
-against the caller's bearer token. `GNA_MCP_TOKENS_FILE` grants each token its
-identities, or `*` for all. There is no unauthenticated mode.
+Every tool takes an `identity` and sees only that identity's rows. Huginn binds it
+to the caller's `identity_binding` row for service `gna`, key `identity`, so the
+agent never chooses it, and a caller without a binding gets no Gná tools. Gná also
+checks the identity against the caller's bearer token. `GNA_MCP_TOKENS_FILE`
+grants each token its identities, or `*` for all. There is no unauthenticated mode.
 
 ```json
-{"tokens": [{"token": "at least 32 random characters", "identities": ["personal"]}]}
+{"tokens": [{"token": "at least 32 random characters", "identities": ["*"]}]}
 ```
 
 ```yaml
 # huginn.yaml
-mcp_servers:
+mcp:
   gna:
     transport: http
     url: http://gna-mcp.default.svc.cluster.local:8080/mcp
     auth:
       value_from:
         env: GNA_MCP_TOKEN
-# in an agent
+presets:
+  assistant:
     mcp:
     - server: gna
-      inject:
-        identity: personal   # or bind: {identity: handle} for each person's own
+      allow: [list_subscriptions, create_subscription]  # and the other tools
+      bind:
+        identity: binding.gna.identity
 ```
 
 `GNA_MCP_LISTEN` sets the address (default `:8080`).
