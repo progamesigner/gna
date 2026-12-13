@@ -375,6 +375,41 @@ func (s *Store) Events(ctx context.Context, subscriptionID int64) ([]Event, erro
 	return s.events(ctx, `e.subscription_id = ? ORDER BY e.id`, subscriptionID)
 }
 
+// EventFilter narrows RecentEvents; empty fields match everything.
+type EventFilter struct {
+	Identity, Slug, Status string
+}
+
+// RecentEvents returns up to limit events matching f, newest first.
+func (s *Store) RecentEvents(ctx context.Context, f EventFilter, limit int) ([]Event, error) {
+	return s.events(ctx, `(CAST(? AS TEXT) = '' OR s.identity = ?) AND (CAST(? AS TEXT) = '' OR s.slug = ?)
+		AND (CAST(? AS TEXT) = '' OR e.status = ?) ORDER BY e.id DESC LIMIT ?`,
+		f.Identity, f.Identity, f.Slug, f.Slug, f.Status, f.Status, limit)
+}
+
+// EventCounts maps each subscription id to its number of events in each status.
+func (s *Store) EventCounts(ctx context.Context) (map[int64]map[string]int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT subscription_id, status, count(*) FROM event GROUP BY subscription_id, status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]map[string]int{}
+	for rows.Next() {
+		var id int64
+		var status string
+		var n int
+		if err := rows.Scan(&id, &status, &n); err != nil {
+			return nil, err
+		}
+		if out[id] == nil {
+			out[id] = map[string]int{}
+		}
+		out[id][status] = n
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) PendingEvents(ctx context.Context, subscriptionID int64) ([]Event, error) {
 	return s.events(ctx, `e.subscription_id = ? AND e.status = ? ORDER BY e.id`, subscriptionID, StatusPending)
 }
@@ -434,13 +469,23 @@ func (s *Store) Notice(ctx context.Context, n Notice) error {
 }
 
 func (s *Store) Notices(ctx context.Context) ([]Notice, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return s.notices(ctx, `ORDER BY n.id`)
+}
+
+// RecentNotices returns up to limit notices, newest first; an empty identity matches all.
+func (s *Store) RecentNotices(ctx context.Context, identity string, limit int) ([]Notice, error) {
+	return s.notices(ctx, `WHERE CAST(? AS TEXT) = '' OR COALESCE(s.identity, c.identity) = ? ORDER BY n.id DESC LIMIT ?`,
+		identity, identity, limit)
+}
+
+func (s *Store) notices(ctx context.Context, tail string, args ...any) ([]Notice, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(`
 		SELECT n.kind, COALESCE(n.subscription_id, 0), COALESCE(n.connector_id, 0), n.detail, n.created_at,
 			COALESCE(s.identity, c.identity), COALESCE(s.slug, c.kind || ':' || c.account)
 		FROM notice n
 		LEFT JOIN subscription s ON s.id = n.subscription_id
 		LEFT JOIN connector c ON c.id = n.connector_id
-		ORDER BY n.id`)
+		`+tail), args...)
 	if err != nil {
 		return nil, err
 	}

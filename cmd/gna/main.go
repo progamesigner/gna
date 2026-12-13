@@ -49,6 +49,9 @@ const usage = `Usage: gna <command>
   subscription enable|disable|archive IDENTITY:SLUG [--if-version N]
   subscription check                      validate active subscriptions and show their sinks
   poll --once --dry-run                   read each subscription once; no cursor moves, nothing is sent
+  status                                  subscriptions with cursors and event counts, sinks, connectors
+  events [--identity NAME] [--subscription SLUG] [--status shadow|pending|delivered] [--limit N]
+  notices [--identity NAME] [--limit N]
   sink set huginn --identity NAME --trigger NAME --url URL
                                           send that identity's events for that trigger to Huginn;
                                           reads the trigger token from stdin
@@ -86,8 +89,15 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return err
 	}
 	defer app.db.Close()
-	if args[0] == "poll" {
+	switch args[0] {
+	case "poll":
 		return app.poll(ctx, args[1:], out)
+	case "status":
+		return app.status(ctx, out)
+	case "events":
+		return app.events(ctx, args[1:], out)
+	case "notices":
+		return app.notices(ctx, args[1:], out)
 	}
 	rest := args[min(len(args), 2):]
 	switch cmd {

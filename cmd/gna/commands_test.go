@@ -11,6 +11,7 @@ import (
 	"github.com/progamesigner/gna/internal/fakegmail"
 	"github.com/progamesigner/gna/internal/gmail"
 	"github.com/progamesigner/gna/internal/oauth"
+	"github.com/progamesigner/gna/internal/store"
 	"github.com/progamesigner/gna/internal/storetest"
 	"github.com/progamesigner/gna/internal/subscription"
 )
@@ -117,6 +118,48 @@ func TestCheckAndDryRun(t *testing.T) {
 		}
 		if ns, _ := db.Notices(ctx); len(ns) != 0 {
 			t.Fatalf("dry run left notices %+v", ns)
+		}
+	})
+}
+
+// The read-only views show what one real tick recorded, filtered as asked.
+func TestStatusEventsAndNotices(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		h := newHarness(t, dsn)
+		ctx := t.Context()
+		_, d := h.a.pipeline()
+		if _, err := d.Tick(ctx, h.sub); err != nil {
+			t.Fatal(err)
+		}
+		h.gmail.Add("thread-a", []string{"Label_billing"}, time.Time{})
+		if out, err := d.Tick(ctx, h.sub); err != nil || out.Events != 1 {
+			t.Fatalf("tick = %+v, %v", out, err)
+		}
+		if err := h.a.db.Notice(ctx, store.Notice{Kind: store.NoticeCursorExpired, SubscriptionID: h.sub.ID,
+			Detail: "history 1 expired;\nresyncing"}); err != nil {
+			t.Fatal(err)
+		}
+		out := h.run(false, func(b *bytes.Buffer) error { return h.a.status(ctx, b) })
+		mustContain(t, out, "personal:billing", "active", "google:me@example.com", `{"label":"Label_billing"}`,
+			"No sinks", "1 active")
+		out = h.run(false, func(b *bytes.Buffer) error {
+			return h.a.events(ctx, []string{"--identity", "personal", "--subscription", "billing", "--status", "shadow", "--limit", "5"}, b)
+		})
+		mustContain(t, out, "personal:billing", "shadow", "gmail-billing", "thread-a")
+		for _, args := range [][]string{{"--identity", "company"}, {"--status", "delivered"}, {"--subscription", "other"}} {
+			out = h.run(false, func(b *bytes.Buffer) error { return h.a.events(ctx, args, b) })
+			if strings.Contains(out, "thread-a") {
+				t.Fatalf("%v ignored:\n%s", args, out)
+			}
+		}
+		h.run(true, func(b *bytes.Buffer) error { return h.a.events(ctx, []string{"--limit", "0"}, b) })
+		out = h.run(false, func(b *bytes.Buffer) error {
+			return h.a.notices(ctx, []string{"--identity", "personal", "--limit", "1"}, b)
+		})
+		mustContain(t, out, "cursor_expired", "billing", "history 1 expired; resyncing")
+		out = h.run(false, func(b *bytes.Buffer) error { return h.a.notices(ctx, []string{"--identity", "company"}, b) })
+		if strings.Contains(out, "cursor_expired") {
+			t.Fatalf("identity filter ignored:\n%s", out)
 		}
 	})
 }

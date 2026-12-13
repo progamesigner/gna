@@ -99,6 +99,14 @@ gna poll --once --dry-run    # reads each one once and lists the events a tick w
 Neither moves a cursor, records an event or calls a sink. A subscription without
 a cursor reports the position `serve` would take as its baseline.
 
+To watch Shadow mode, read what `serve` recorded. These commands only read:
+
+```sh
+gna status                                     # cursors, event counts per status, sinks, connectors
+gna events --identity personal --status shadow --limit 20
+gna notices --limit 20                         # paused subscriptions, expired cursors, revoked connectors
+```
+
 Every change bumps the subscription's `version`. With `--if-version`, a change
 fails if someone else changed the subscription first. Changing the label,
 account or source spec starts a fresh baseline on the next tick. An active
