@@ -120,3 +120,16 @@ CREATE TABLE notice (
 );
 CREATE INDEX notice_subscription_id_idx ON notice (subscription_id);
 CREATE INDEX notice_connector_id_idx ON notice (connector_id);
+
+-- Where an identity's events for one trigger go. Without a row they stay in Shadow mode.
+CREATE TABLE sink (
+	id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	identity text NOT NULL CHECK (identity ~ '^[a-z0-9][a-z0-9_-]{0,63}$'),
+	trigger_name text NOT NULL CHECK (trigger_name ~ '^[a-z0-9][a-z0-9_-]{0,63}$'),
+	kind text NOT NULL CHECK (kind IN ('huginn')),
+	base_url text NOT NULL CHECK (base_url ~ '^https?://.+' AND char_length(base_url) <= 2048),
+	sealed_token text NOT NULL CHECK (sealed_token <> ''),
+	created_at timestamptz NOT NULL DEFAULT now(),
+	updated_at timestamptz NOT NULL DEFAULT now(),
+	CONSTRAINT sink_identity_trigger_name_key UNIQUE (identity, trigger_name)
+);

@@ -111,3 +111,15 @@ CREATE TABLE notice (
 ) STRICT;
 CREATE INDEX notice_subscription_id_idx ON notice (subscription_id);
 CREATE INDEX notice_connector_id_idx ON notice (connector_id);
+
+CREATE TABLE sink (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	identity TEXT NOT NULL CHECK (length(identity) BETWEEN 1 AND 64 AND identity GLOB '[a-z0-9]*' AND identity NOT GLOB '*[^a-z0-9_-]*'),
+	trigger_name TEXT NOT NULL CHECK (length(trigger_name) BETWEEN 1 AND 64 AND trigger_name GLOB '[a-z0-9]*' AND trigger_name NOT GLOB '*[^a-z0-9_-]*'),
+	kind TEXT NOT NULL CHECK (kind IN ('huginn')),
+	base_url TEXT NOT NULL CHECK ((base_url GLOB 'http://?*' OR base_url GLOB 'https://?*') AND length(base_url) <= 2048),
+	sealed_token TEXT NOT NULL CHECK (sealed_token <> ''),
+	created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
+	updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) CHECK (updated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
+	CONSTRAINT sink_identity_trigger_name_key UNIQUE (identity, trigger_name)
+) STRICT;

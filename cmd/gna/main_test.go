@@ -113,3 +113,40 @@ func TestSubscriptionCommands(t *testing.T) {
 		must("Added personal:billing", add...)
 	})
 }
+
+func TestSinkCommands(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		db := storetest.Open(t, dsn)
+		a := &app{db: db}
+		ctx := t.Context()
+		var out bytes.Buffer
+		if err := a.sinkSet(ctx, []string{"huginn", "--identity", "personal", "--trigger", "gmail-billing",
+			"--url", "https://huginn.example"}, strings.NewReader("tok3n\n"), &out); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range [][]string{
+			{"huginn", "--identity", "personal", "--trigger", "Bad", "--url", "https://h"},
+			{"huginn", "--identity", "", "--trigger", "t", "--url", "https://h"},
+			{"huginn", "--identity", "personal", "--trigger", "t", "--url", "ftp://h"},
+		} {
+			if err := a.sinkSet(ctx, bad, strings.NewReader("x\n"), io.Discard); err == nil {
+				t.Fatalf("%v accepted", bad)
+			}
+		}
+		out.Reset()
+		if err := a.sinkList(ctx, &out); err != nil || !strings.Contains(out.String(), "personal  gmail-billing  huginn  https://huginn.example") ||
+			strings.Contains(out.String(), "tok3n") {
+			t.Fatalf("list = %q, %v", out.String(), err)
+		}
+		if _, token, err := db.SinkToken(ctx, "personal", "gmail-billing"); err != nil || token != "tok3n" {
+			t.Fatalf("token = %q, %v", token, err)
+		}
+		if err := a.sinkRemove(ctx, []string{"huginn", "--identity", "personal", "--trigger", "gmail-billing"}, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := a.sinkList(ctx, &out); err != nil || !strings.Contains(out.String(), "Shadow mode") {
+			t.Fatalf("list = %q, %v", out.String(), err)
+		}
+	})
+}

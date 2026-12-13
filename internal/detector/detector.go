@@ -23,10 +23,10 @@ type Sink interface {
 type Detector struct {
 	Sources map[string]source.Source
 	Store   *store.Store
-	// Sink returns the configured sink, or nil for Shadow mode: events are recorded
-	// and logged, never sent. It is read on every tick, so turning a sink on or off
-	// needs no restart.
-	Sink func(context.Context) (Sink, error)
+	// Sink returns the sink for exactly this identity and trigger, or nil for Shadow
+	// mode: events are recorded and logged, never sent. It is read on every tick, so
+	// turning a sink on or off needs no restart.
+	Sink func(ctx context.Context, identity, trigger string) (Sink, error)
 	Log  *slog.Logger
 }
 
@@ -40,14 +40,12 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	if !ok {
 		return Outcome{}, fmt.Errorf("unknown source %s", sub.Source)
 	}
-	var sink Sink
-	if d.Sink != nil {
-		var err error
-		if sink, err = d.Sink(ctx); err != nil {
-			return Outcome{}, fmt.Errorf("load sink: %w", err)
-		}
+	sinks := d.sinks()
+	sink, err := sinks(ctx, sub.Identity, sub.Trigger)
+	if err != nil {
+		return Outcome{}, fmt.Errorf("load sink: %w", err)
 	}
-	d.deliverPending(ctx, sink, sub)
+	d.deliverPending(ctx, sinks, sub)
 
 	cursor, err := d.Store.Cursor(ctx, sub.ID)
 	if err != nil {
@@ -77,21 +75,44 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 			"identity", e.Identity, "subscription", e.Subscription, "source", e.Source, "account", e.Account,
 			"object_id", e.ObjectID, "item_ids", e.ItemIDs, "position", e.Position, "status", e.Status)
 	}
-	d.deliverPending(ctx, sink, sub)
+	d.deliverPending(ctx, sinks, sub)
 	return Outcome{Events: len(events)}, nil
 }
 
-// Delivery failures never block detection; the event stays pending for the next tick.
-func (d *Detector) deliverPending(ctx context.Context, sink Sink, sub subscription.Subscription) {
-	if sink == nil {
-		return
+type sinkFunc func(ctx context.Context, identity, trigger string) (Sink, error)
+
+// sinks looks each identity and trigger up once per tick.
+func (d *Detector) sinks() sinkFunc {
+	seen := map[[2]string]Sink{}
+	return func(ctx context.Context, identity, trigger string) (Sink, error) {
+		key := [2]string{identity, trigger}
+		if s, ok := seen[key]; ok || d.Sink == nil {
+			return s, nil
+		}
+		s, err := d.Sink(ctx, identity, trigger)
+		if err == nil {
+			seen[key] = s
+		}
+		return s, err
 	}
+}
+
+// Each pending event goes to the sink of the trigger it was recorded for. Delivery
+// failures never block detection; the event stays pending for the next tick.
+func (d *Detector) deliverPending(ctx context.Context, sinks sinkFunc, sub subscription.Subscription) {
 	events, err := d.Store.PendingEvents(ctx, sub.ID)
 	if err != nil {
 		d.Log.Warn("cannot read pending events", "subscription", sub.Key(), "error", err)
 		return
 	}
 	for _, e := range events {
+		sink, err := sinks(ctx, e.Identity, e.Trigger)
+		if err != nil || sink == nil {
+			if err != nil {
+				d.Log.Warn("cannot load sink", "event", e.ID, "trigger", e.Trigger, "error", err)
+			}
+			continue
+		}
 		if err := sink.Deliver(ctx, e); err != nil {
 			d.Log.Warn("delivery failed", "event", e.ID, "error", err)
 			err = d.Store.MarkFailed(ctx, e.ID, err)

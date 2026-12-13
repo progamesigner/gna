@@ -8,8 +8,9 @@ Detection runs as plain code. Each tick reads Gmail history, filters changes by
 label and compares them with the stored cursor. If the history cursor expires,
 Gná resyncs the label.
 
-Without a Huginn sink, Gná runs in Shadow mode: it records events and sends
-nothing. With a sink, it delivers events to Huginn using an idempotency key.
+Each identity and trigger pair has its own Huginn sink, or none. Without one,
+that pair runs in Shadow mode: Gná records its events and sends nothing. With
+one, Gná delivers them to Huginn using an idempotency key.
 SQLite or PostgreSQL stores subscriptions, cursors, reported items and events so a
 replay or restart does not report old mail again.
 
@@ -43,7 +44,8 @@ gna connector list
 gna connector verify                          # refreshes each token, checks account and scopes
 gna subscription add --identity personal --slug billing --account me@example.com \
   --label Label_123 --trigger gmail-billing   # a Gmail label id; gmail.metadata cannot search with q
-gna sink set huginn --url https://huginn.example  # asks for the trigger token; omit for Shadow mode
+gna sink set huginn --identity personal --trigger gmail-billing \
+  --url https://huginn.example                # asks for the trigger token; omit for Shadow mode
 gna serve
 ```
 
@@ -61,6 +63,18 @@ include the identity and account. Huginn receives the identity in
 `context.identity` and `correlation.identity`, with the account in
 `context.account`. `connector remove` deletes a connector nothing refers to;
 otherwise it erases the token and keeps the row, and its subscriptions pause.
+
+### Sinks
+
+A sink serves exactly one identity and one trigger, with its own token. A
+subscription whose pair has no sink stays in Shadow mode, even if other pairs
+have one. An event that is still pending goes to the sink of the trigger it was
+recorded under, so changing a subscription's trigger does not reroute it.
+
+```sh
+gna sink list                                  # never shows tokens
+gna sink remove huginn --identity personal --trigger gmail-billing
+```
 
 ### Subscriptions
 

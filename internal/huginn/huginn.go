@@ -19,31 +19,32 @@ import (
 	"github.com/progamesigner/gna/internal/store"
 )
 
-// CredentialName is where `gna sink set huginn` stores the sink's URL and token.
-const CredentialName = "sink.huginn"
+// Kind is the sink kind `gna sink set huginn` stores.
+const Kind = "huginn"
 
 type Sink struct {
-	BaseURL string       `json:"base_url"`
-	Token   string       `json:"token"`
-	HTTP    *http.Client `json:"-"`
+	BaseURL string
+	Token   string
+	HTTP    *http.Client
 }
 
 func (s *Sink) String() string { return "huginn.Sink{" + s.BaseURL + "}" }
 
-// FromStore reads the sink that `gna sink set huginn` stored, on every call; with none
-// stored it returns nil, which keeps Shadow mode.
-func FromStore(db *store.Store, hc *http.Client) func(context.Context) (detector.Sink, error) {
-	return func(ctx context.Context) (detector.Sink, error) {
-		var s Sink
-		err := db.Credential(ctx, CredentialName, &s)
+// FromStore reads the sink `gna sink set huginn` stored for exactly this identity and
+// trigger, on every call. With none it returns nil, which keeps Shadow mode.
+func FromStore(db *store.Store, hc *http.Client) func(ctx context.Context, identity, trigger string) (detector.Sink, error) {
+	return func(ctx context.Context, identity, trigger string) (detector.Sink, error) {
+		k, token, err := db.SinkToken(ctx, identity, trigger)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		s.HTTP = hc
-		return &s, nil
+		if k.Kind != Kind {
+			return nil, fmt.Errorf("sink %s:%s is %s, not %s", identity, trigger, k.Kind, Kind)
+		}
+		return &Sink{BaseURL: k.BaseURL, Token: token, HTTP: hc}, nil
 	}
 }
 

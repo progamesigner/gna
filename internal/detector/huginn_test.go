@@ -11,6 +11,7 @@ import (
 
 	"github.com/progamesigner/gna/internal/huginn"
 	"github.com/progamesigner/gna/internal/store"
+	"github.com/progamesigner/gna/internal/subscription"
 )
 
 type received struct {
@@ -40,9 +41,12 @@ func newFakeHuginn(t *testing.T) *fakeHuginn {
 	return f
 }
 
-// useHuginn stores the sink the way `gna sink set huginn` does.
-func (e *env) useHuginn(h *fakeHuginn) {
-	if err := e.db.SetCredential(e.ctx, huginn.CredentialName, huginn.Sink{BaseURL: h.URL, Token: "trigger-token"}); err != nil {
+// useHuginn stores a sink for the subscription's identity and trigger the way
+// `gna sink set huginn` does.
+func (e *env) useHuginn(h *fakeHuginn) { e.sinkFor(h, e.sub.Identity, e.sub.Trigger) }
+
+func (e *env) sinkFor(h *fakeHuginn, identity, trigger string) {
+	if err := e.db.PutSink(e.ctx, identity, trigger, huginn.Kind, h.URL, "trigger-token"); err != nil {
 		e.t.Fatal(err)
 	}
 	e.d.Sink = huginn.FromStore(e.db, nil)
@@ -124,6 +128,60 @@ func TestFailedDeliveryRetriesWithTheSameKey(t *testing.T) {
 		}
 		if got := e.events(); got[0].Status != store.StatusDelivered || got[0].Attempts != 2 {
 			t.Fatalf("event = %+v", got[0])
+		}
+	})
+}
+
+// A sink serves exactly one identity and trigger; any other pair stays in Shadow mode.
+func TestSinksMatchIdentityAndTriggerExactly(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		h := newFakeHuginn(t)
+		e.sinkFor(h, "company", e.sub.Trigger)
+		e.sinkFor(h, e.sub.Identity, "gmail-other")
+		e.tick(baseline)
+		e.gmail.Add("thread-a", []string{label}, time.Time{})
+		e.tick(events(1))
+		if got := e.events(); len(got) != 1 || got[0].Status != store.StatusShadow {
+			t.Fatalf("events = %+v", got)
+		}
+		if r := h.requests(); len(r) != 0 {
+			t.Fatalf("Huginn got %+v", r)
+		}
+	})
+}
+
+// A pending event goes to the sink of the trigger it was recorded under, even after
+// the subscription moved to another trigger.
+func TestPendingEventsKeepTheirTrigger(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		h := newFakeHuginn(t)
+		h.set(http.StatusServiceUnavailable)
+		e.useHuginn(h)
+		e.tick(baseline)
+		e.gmail.Add("thread-a", []string{label}, time.Time{})
+		e.tick(events(1))
+
+		r, err := e.db.SubscriptionBySlug(e.ctx, e.sub.Identity, e.sub.Slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.RouteConfig, _ = subscription.EncodeRoute("gmail-moved")
+		if r, err = e.db.UpdateSubscription(e.ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		if e.sub, err = r.Subscription("label"); err != nil {
+			t.Fatal(err)
+		}
+		h.set(http.StatusAccepted)
+		e.tick(events(0))
+		got := h.requests()
+		if last := got[len(got)-1]; last.path != "POST /v1/triggers/gmail-billing" {
+			t.Fatalf("requests = %+v", got)
+		}
+		if ev := e.events(); ev[0].Status != store.StatusDelivered {
+			t.Fatalf("events = %+v", ev)
 		}
 	})
 }

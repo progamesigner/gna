@@ -47,8 +47,12 @@ const usage = `Usage: gna <command>
   subscription list [--identity NAME] [--all]
   subscription update IDENTITY:SLUG [--account EMAIL] [--label LABEL] [--trigger NAME] [--if-version N]
   subscription enable|disable|archive IDENTITY:SLUG [--if-version N]
-  sink set huginn --url URL               store the Huginn sink; reads the trigger token from stdin
-  sink remove huginn                      back to Shadow mode
+  sink set huginn --identity NAME --trigger NAME --url URL
+                                          send that identity's events for that trigger to Huginn;
+                                          reads the trigger token from stdin
+  sink remove huginn --identity NAME --trigger NAME
+                                          back to Shadow mode for that pair
+  sink list
 
 Environment: GNA_DATABASE_URL (SQLite path or postgres:// URL), GNA_SECRET_KEY, and for
 serve GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL.
@@ -102,6 +106,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return app.subscriptionSetStatus(ctx, args[1], rest, out)
 	case "sink set":
 		return app.sinkSet(ctx, rest, in, out)
+	case "sink list":
+		return app.sinkList(ctx, out)
 	case "sink remove":
 		return app.sinkRemove(ctx, rest, out)
 	}
@@ -311,38 +317,81 @@ func (a *app) connectorRemove(ctx context.Context, refs []string, out io.Writer)
 	return nil
 }
 
-func (a *app) sinkSet(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
-	if len(args) == 0 || args[0] != "huginn" {
-		return errors.New("usage: gna sink set huginn --url URL")
+// sinkFlags parses --identity and --trigger, the pair a sink serves.
+func sinkFlags(name string, args []string, extra func(*flag.FlagSet)) (identity, trigger string, err error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.StringVar(&identity, "identity", "", "identity whose events use the sink")
+	fs.StringVar(&trigger, "trigger", "", "Huginn trigger name, as in the subscriptions")
+	if extra != nil {
+		extra(fs)
 	}
-	fs := flag.NewFlagSet("sink set huginn", flag.ContinueOnError)
-	base := fs.String("url", "", "Huginn base URL")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
+		return "", "", err
+	}
+	if err := subscription.ValidateIdentity(identity); err != nil {
+		return "", "", fmt.Errorf("--identity: %w", err)
+	}
+	if err := subscription.ValidateSlug(trigger); err != nil {
+		return "", "", fmt.Errorf("--trigger %w", err)
+	}
+	return identity, trigger, nil
+}
+
+func (a *app) sinkSet(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	if len(args) == 0 || args[0] != huginn.Kind {
+		return errors.New("usage: gna sink set huginn --identity NAME --trigger NAME --url URL")
+	}
+	var base string
+	identity, trigger, err := sinkFlags("sink set huginn", args[1:], func(fs *flag.FlagSet) {
+		fs.StringVar(&base, "url", "", "Huginn base URL")
+	})
+	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(*base, "http://") && !strings.HasPrefix(*base, "https://") {
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		return errors.New("--url must be an http(s) URL")
 	}
 	token, err := readSecret(in, out, "Trigger token: ")
 	if err != nil {
 		return err
 	}
-	if err := a.db.SetCredential(ctx, huginn.CredentialName, huginn.Sink{BaseURL: *base, Token: token}); err != nil {
+	if err := a.db.PutSink(ctx, identity, trigger, huginn.Kind, base, token); err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "Events now go to Huginn.")
+	fmt.Fprintf(out, "Events of identity %s for trigger %s now go to Huginn.\n", identity, trigger)
 	return nil
 }
 
 func (a *app) sinkRemove(ctx context.Context, args []string, out io.Writer) error {
-	if len(args) != 1 || args[0] != "huginn" {
-		return errors.New("usage: gna sink remove huginn")
+	if len(args) == 0 || args[0] != huginn.Kind {
+		return errors.New("usage: gna sink remove huginn --identity NAME --trigger NAME")
 	}
-	if err := a.db.DeleteCredential(ctx, huginn.CredentialName); err != nil && !errors.Is(err, store.ErrNotFound) {
+	identity, trigger, err := sinkFlags("sink remove huginn", args[1:], nil)
+	if err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "Back to Shadow mode: events are recorded, not sent.")
+	if err := a.db.RemoveSink(ctx, identity, trigger); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	fmt.Fprintf(out, "Back to Shadow mode for identity %s, trigger %s: events are recorded, not sent.\n", identity, trigger)
 	return nil
+}
+
+func (a *app) sinkList(ctx context.Context, out io.Writer) error {
+	sinks, err := a.db.Sinks(ctx)
+	if err != nil {
+		return err
+	}
+	if len(sinks) == 0 {
+		fmt.Fprintln(out, "No sinks: every trigger is in Shadow mode.")
+		return nil
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "IDENTITY\tTRIGGER\tKIND\tURL\tUPDATED")
+	for _, k := range sinks {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", k.Identity, k.Trigger, k.Kind, k.BaseURL, k.UpdatedAt.Format(time.RFC3339))
+	}
+	return w.Flush()
 }
 
 // readSecret reads one line without echo on a terminal, or from piped input.
