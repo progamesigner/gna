@@ -62,10 +62,11 @@ func (m *Manager) Hint(identity, id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.running[identity+":"+id]
-	if ok {
+	if ok && r.worker != nil {
 		r.worker.Hint()
+		return true
 	}
-	return ok
+	return false
 }
 
 func (m *Manager) Worker(identity, id string) *Worker {
@@ -77,11 +78,18 @@ func (m *Manager) Worker(identity, id string) *Worker {
 	return nil
 }
 
+func (r *running) stop() {
+	if r.worker != nil {
+		r.worker.Stop()
+		r.worker = nil
+	}
+}
+
 func (m *Manager) StopAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, r := range m.running {
-		r.worker.Stop()
+		r.stop()
 		delete(m.running, id)
 	}
 }
@@ -93,7 +101,23 @@ func (m *Manager) Reload(ctx context.Context) []string {
 	if m.running == nil {
 		m.running = map[string]*running{}
 	}
-	wanted, problems, paused := m.load(ctx)
+	entries, err := m.Source.List(ctx)
+	if err != nil {
+		// Retain the references until a complete snapshot can confirm which notes disappeared.
+		for _, r := range m.running {
+			r.stop()
+		}
+		if m.problems == nil {
+			m.problems = map[string]store.Notice{}
+		}
+		if _, reported := m.problems["source"]; !reported {
+			n := store.Notice{Kind: "subscription_paused", Subject: "source", Detail: fmt.Sprintf("subscription source unavailable: %v", err)}
+			m.notice(ctx, n)
+			m.problems["source"] = n
+		}
+		return nil
+	}
+	wanted, problems, paused := m.load(ctx, entries)
 
 	// Report each problem once, until it changes or goes away.
 	for _, ref := range sortedKeys(problems) {
@@ -112,7 +136,7 @@ func (m *Manager) Reload(ctx context.Context) []string {
 		if _, ok := wanted[id]; ok {
 			continue
 		}
-		r.worker.Stop()
+		r.stop()
 		delete(m.running, id)
 		if _, ok := paused[id]; ok {
 			continue
@@ -127,10 +151,11 @@ func (m *Manager) Reload(ctx context.Context) []string {
 
 	for id, w := range wanted {
 		if r, ok := m.running[id]; ok {
-			if r.sub == w.sub {
+			if r.worker != nil && r.sub == w.sub {
+				r.ref = w.ref
 				continue
 			}
-			r.worker.Stop()
+			r.stop()
 		}
 		w.worker = StartWorker(w.sub, m.Tick, m.Poll, m.Backoff, m.Log)
 		m.running[id] = w
@@ -138,13 +163,8 @@ func (m *Manager) Reload(ctx context.Context) []string {
 	return sortedKeys(m.running)
 }
 
-func (m *Manager) load(ctx context.Context) (wanted map[string]*running, problems, paused map[string]store.Notice) {
+func (m *Manager) load(ctx context.Context, entries []subscription.Entry) (wanted map[string]*running, problems, paused map[string]store.Notice) {
 	wanted, problems, paused = map[string]*running{}, map[string]store.Notice{}, map[string]store.Notice{}
-	entries, err := m.Source.List(ctx)
-	if err != nil {
-		problems["source"] = store.Notice{Kind: "subscription_invalid", Subject: "source", Detail: fmt.Sprintf("subscription source unavailable: %v", err)}
-		return
-	}
 	var valid []*running
 	count := map[string]int{}
 	for _, e := range entries {

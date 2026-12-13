@@ -206,7 +206,7 @@ func TestDuplicateIDsAreBothDropped(t *testing.T) {
 	}
 }
 
-func TestMissingDirectoryDropsEverything(t *testing.T) {
+func TestSourceOutagePausesUntilACompleteReload(t *testing.T) {
 	f := newFixture(t)
 	f.write("billing.md", valid)
 	f.reload("billing")
@@ -215,8 +215,19 @@ func TestMissingDirectoryDropsEverything(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.reload()
-	if !slices.ContainsFunc(f.notices(), func(n store.Notice) bool { return n.Subject == "source" }) {
-		t.Fatalf("notices = %+v", f.notices())
+	f.reload()
+	if c, err := f.db.Cursor(f.ctx, "personal", "billing"); err != nil || c == nil {
+		t.Fatalf("lost cursor during outage: %v, %v", c, err)
+	}
+	if n := f.notices(); len(n) != 1 || n[0].Subject != "source" {
+		t.Fatalf("notices = %+v", n)
+	}
+	if err := os.Mkdir(f.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.reload()
+	if c, err := f.db.Cursor(f.ctx, "personal", "billing"); err != nil || c != nil {
+		t.Fatalf("cursor after confirmed deletion: %v, %v", c, err)
 	}
 }
 
