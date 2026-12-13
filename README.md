@@ -42,6 +42,7 @@ gna google client set --id CLIENT_ID          # asks for the client secret
 gna connector add google --identity personal --account me@example.com --scope gmail.metadata
 gna connector list
 gna connector verify                          # refreshes each token, checks account and scopes
+gna gmail labels --account me@example.com    # label ids to use with --label
 gna subscription add --identity personal --slug billing --account me@example.com \
   --label Label_123 --trigger gmail-billing   # a Gmail label id; gmail.metadata cannot search with q
 gna sink set huginn --identity personal --trigger gmail-billing \

@@ -162,3 +162,23 @@ func (c *Client) Message(ctx context.Context, id string) (*api.Message, error) {
 		return s.Users.Messages.Get("me", id).Format("metadata").Fields("id,threadId,labelIds,internalDate").Context(ctx).Do()
 	})
 }
+
+// Label is one Gmail label: Type is "system" (INBOX, SPAM…) or "user".
+type Label struct {
+	ID, Name, Type string
+}
+
+// Labels lists the account's labels, the ids that subscriptions filter on.
+func (c *Client) Labels(ctx context.Context) ([]Label, error) {
+	r, err := request(ctx, c, func(s *api.Service) (*api.ListLabelsResponse, error) {
+		return s.Users.Labels.List("me").Context(ctx).Do()
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Label, 0, len(r.Labels))
+	for _, l := range r.Labels {
+		out = append(out, Label{ID: l.Id, Name: l.Name, Type: l.Type})
+	}
+	return out, nil
+}

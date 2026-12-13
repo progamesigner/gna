@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -43,6 +45,7 @@ const usage = `Usage: gna <command>
   connector list
   connector verify [REF]...               check every connector, or the ones named (e.g. google:me@example.com)
   connector remove REF
+  gmail labels --account EMAIL            list the account's label ids, for --label
   subscription add --identity NAME --slug NAME --account EMAIL --label LABEL --trigger NAME [--disabled]
   subscription list [--identity NAME] [--all]
   subscription update IDENTITY:SLUG [--account EMAIL] [--label LABEL] [--trigger NAME] [--if-version N]
@@ -123,6 +126,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return app.subscriptionSetStatus(ctx, args[1], rest, out)
 	case "sink set":
 		return app.sinkSet(ctx, rest, in, out)
+	case "gmail labels":
+		return app.gmailLabels(ctx, rest, out)
 	case "sink list":
 		return app.sinkList(ctx, out)
 	case "sink remove":
@@ -434,4 +439,38 @@ func readSecret(in io.Reader, out io.Writer, prompt string) (string, error) {
 		return "", errors.New("the secret is empty")
 	}
 	return value, nil
+}
+
+func (a *app) gmailLabels(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("gmail labels", flag.ContinueOnError)
+	account := fs.String("account", "", "the Google account whose labels to list")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *account == "" {
+		return errors.New("usage: gna gmail labels --account EMAIL")
+	}
+	c, err := a.db.Connector(ctx, store.ConnectorRef(connector.KindGoogle, *account))
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("no Google connector for %s; run `gna connector add google` first", *account)
+	}
+	if err != nil {
+		return err
+	}
+	if c.Status != store.ConnectorActive {
+		return fmt.Errorf("connector %s is %s", c.Ref(), c.Status)
+	}
+	labels, err := a.gmailClient(c.Account).Labels(ctx)
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(labels, func(x, y gmail.Label) int {
+		return cmp.Or(cmp.Compare(x.Type, y.Type), cmp.Compare(x.Name, y.Name))
+	})
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tNAME\tTYPE")
+	for _, l := range labels {
+		fmt.Fprintf(w, "%s\t%s\t%s\n", l.ID, l.Name, l.Type)
+	}
+	return w.Flush()
 }

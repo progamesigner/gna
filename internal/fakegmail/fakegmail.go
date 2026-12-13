@@ -1,6 +1,6 @@
 // Package fakegmail is one Google account's in-memory Gmail mailbox behind httptest, for
-// tests. It models what Gná uses: profile, history (paged, with expiry), message list
-// and metadata, the OAuth token endpoint (authorization code and refresh), userinfo,
+// tests. It models what Gná uses: profile, labels, history (paged, with expiry), message
+// list and metadata, the OAuth token endpoint (authorization code and refresh), userinfo,
 // injected failures and expired access tokens.
 package fakegmail
 
@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -49,6 +50,8 @@ type Server struct {
 	Email string
 	// Scopes are what the account granted, as the token endpoint reports them.
 	Scopes []string
+	// Labels maps label ids to names; an id equal to its name is a system label.
+	Labels map[string]string
 
 	mu            sync.Mutex
 	historyID     int64
@@ -68,6 +71,7 @@ func New(t testing.TB) *Server {
 		Code:          "good-code",
 		Email:         "me@example.com",
 		Scopes:        []string{"https://www.googleapis.com/auth/gmail.metadata", "openid", "https://www.googleapis.com/auth/userinfo.email"},
+		Labels:        map[string]string{"INBOX": "INBOX"},
 		historyID:     1000,
 		messages:      map[string]*message{},
 		pageSize:      2,
@@ -177,6 +181,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]any{"historyId": strconv.FormatInt(s.historyID, 10)})
 	case path == prefix+"/history":
 		s.listHistory(w, q.Get("startHistoryId"), q.Get("labelId"), q.Get("pageToken"))
+	case path == prefix+"/labels":
+		var labels []map[string]any
+		for _, id := range slices.Sorted(maps.Keys(s.Labels)) {
+			kind := "user"
+			if id == s.Labels[id] {
+				kind = "system"
+			}
+			labels = append(labels, map[string]any{"id": id, "name": s.Labels[id], "type": kind})
+		}
+		reply(w, 200, map[string]any{"labels": labels})
 	case path == prefix+"/messages":
 		s.listMessages(w, q.Get("labelIds"), q.Get("pageToken"))
 	case len(path) > len(prefix+"/messages/"):

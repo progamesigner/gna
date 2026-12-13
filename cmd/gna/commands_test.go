@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -162,4 +163,17 @@ func TestStatusEventsAndNotices(t *testing.T) {
 			t.Fatalf("identity filter ignored:\n%s", out)
 		}
 	})
+}
+
+func TestGmailLabelsListsTheAccountsLabels(t *testing.T) {
+	h := newHarness(t, filepath.Join(t.TempDir(), "gna.db"))
+	h.gmail.Labels["Label_billing"] = "Billing"
+	out := h.run(false, func(b *bytes.Buffer) error {
+		return h.a.gmailLabels(t.Context(), []string{"--account", "ME@example.com"}, b)
+	})
+	mustContain(t, out, "Label_billing", "Billing", "user", "INBOX", "system")
+	h.run(true, func(b *bytes.Buffer) error {
+		return h.a.gmailLabels(t.Context(), []string{"--account", "other@example.com"}, b)
+	})
+	h.run(true, func(b *bytes.Buffer) error { return h.a.gmailLabels(t.Context(), nil, b) })
 }
