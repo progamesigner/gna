@@ -1,0 +1,53 @@
+# Gná in Shadow mode: it records events and sends nothing until a sink is set.
+# Subscriptions live in the database: kubectl exec -it deploy/gna-shadow -- /gna subscription add …
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: default
+  name: gna-shadow
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: gna-shadow
+  template:
+    metadata:
+      labels:
+        app: gna-shadow
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gna
+          image: registry.example.invalid/gna:replace-with-verified-digest
+          args: ["serve"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            # Store the password as a percent-encoded URI component.
+            - name: GNA_DB_PASSWORD_URI
+              valueFrom:
+                secretKeyRef:
+                  name: gna-shadow
+                  key: GNA_DB_PASSWORD_URI
+            - name: GNA_DATABASE_URL
+              value: "postgresql://gna:$(GNA_DB_PASSWORD_URI)@postgresql.default.svc.cluster.local:5432/gna"
+            - name: GNA_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: gna-shadow
+                  key: GNA_SECRET_KEY
+            - name: GNA_POLL_INTERVAL
+              value: 5m
+            - name: GNA_RELOAD_INTERVAL
+              value: 1m
