@@ -133,3 +133,7 @@ CHECK on every status column.
 Run the tests with `go test ./...`. They use a fake Google server and a fake
 Huginn; nothing calls Google or a real Huginn. Store and detection tests run on
 SQLite, and on PostgreSQL too when `GNA_TEST_POSTGRES_URL` names a server.
+
+## License
+
+Released under the [MIT License](LICENSE).
