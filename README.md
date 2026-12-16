@@ -136,4 +136,6 @@ SQLite, and on PostgreSQL too when `GNA_TEST_POSTGRES_URL` names a server.
 
 ## License
 
-Released under the [MIT License](LICENSE).
+The source code and documentation for Gná are licensed under the [Apache License 2.0](LICENSE). Third-party materials retain their own licenses.
+
+Copyright (c) 2026 Yang Sheng Han
