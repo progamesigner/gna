@@ -6,10 +6,12 @@ on:
   push:
     branches:
     - main
+    tags:
+    - v*
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref_type == 'tag' && 'releases' || github.ref }}
+  queue: max
 
 permissions:
   contents: read
@@ -51,8 +53,7 @@ jobs:
         ports:
         - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d gna"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+          --health-cmd "pg_isready -U postgres -d gna" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       GNA_TEST_POSTGRES_URL: postgres://postgres:test@localhost:5432/gna?sslmode=disable
     steps:
@@ -68,3 +69,27 @@ jobs:
         for cmd in "connector list" "subscription list" status; do
           docker run --rm --tmpfs /data:uid=65532,gid=65532 -e GNA_SECRET_KEY gna:test $cmd
         done
+
+  publish:
+    if: github.event_name == 'push' && !github.event.deleted && github.ref_type == 'branch'
+    needs:
+    - build
+    - test
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    uses: ./.github/workflows/publish.yaml
+
+  release:
+    if: github.event_name == 'push' && !github.event.deleted && github.ref_type == 'tag'
+    needs:
+    - build
+    - test
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+      packages: write
+    uses: ./.github/workflows/release.yaml

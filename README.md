@@ -17,6 +17,17 @@ replay or restart does not report old mail again.
 Subscriptions live in Gná's own database and are managed with `gna subscription`.
 Gná reloads them and checks connector access regularly.
 
+## Images and releases
+
+After checks pass on a push to `main`, CI publishes only
+`ghcr.io/progamesigner/gna:sha-<short>`. A tag such as `v1.2.3` on that branch
+publishes `:1.2.3`. The highest stable version on each line updates `:1.2`,
+`:1` (from 1.0 onward) and `:latest`. Pre-releases such as `v1.2.3-rc.1`
+leave those tags alone and appear as pre-releases on GitHub.
+
+[GitHub Releases](https://github.com/progamesigner/gna/releases) include
+amd64 and arm64 binaries for Linux, macOS and Windows, plus `SHA256SUMS`.
+
 ## Setup
 
 Gná is a single Go binary (`cmd/gna`). OAuth client secrets, connector tokens
