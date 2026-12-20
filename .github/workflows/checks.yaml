@@ -3,19 +3,14 @@ name: Checks
 on:
   merge_group:
   pull_request:
-  push:
-    branches:
-    - main
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   build:
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -26,7 +21,6 @@ jobs:
         - darwin/arm64
         - windows/amd64
         - windows/arm64
-    runs-on: ubuntu-latest
     env:
       CGO_ENABLED: 0
     steps:
@@ -34,14 +28,18 @@ jobs:
     - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: go.mod
-    - run: echo "GOOS=${TARGET%/*}" >> "$GITHUB_ENV" && echo "GOARCH=${TARGET#*/}" >> "$GITHUB_ENV"
+    - run: |
+        echo "GOOS=${TARGET%/*}" >> "$GITHUB_ENV"
+        echo "GOARCH=${TARGET#*/}" >> "$GITHUB_ENV"
       env:
         TARGET: ${{ matrix.target }}
-    - run: go build -trimpath -o /dev/null ./cmd/gna
+    - run: go build -trimpath -ldflags "-X main.version=v$(cat VERSION)" -o /dev/null ./cmd/gna
     - run: go vet ./...
 
   test:
     runs-on: ubuntu-latest
+    env:
+      GNA_TEST_POSTGRES_URL: postgres://postgres:test@localhost:5432/gna?sslmode=disable
     services:
       postgres:
         image: postgres:18
@@ -51,18 +49,17 @@ jobs:
         ports:
         - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d gna"
-          --health-interval 5s --health-timeout 5s --health-retries 10
-    env:
-      GNA_TEST_POSTGRES_URL: postgres://postgres:test@localhost:5432/gna?sslmode=disable
+          --health-cmd "pg_isready -U postgres -d gna" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: progamesigner/workflow-validator-action@89f560e6e35bd742b601428af354acb453ee93d5 # v1.0.0
     - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: go.mod
     - run: test -z "$(gofmt -l cmd internal)"
     - run: go test -race ./...
     - run: docker build -t gna:test .
+    - run: test "$(docker run --rm gna:test version)" = "v$(cat VERSION)"
     - run: |
         export GNA_SECRET_KEY="$(docker run --rm gna:test key generate)"
         for cmd in "connector list" "subscription list" status; do

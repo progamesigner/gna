@@ -36,8 +36,11 @@ import (
 	"github.com/progamesigner/gna/internal/watch"
 )
 
+var version = "dev"
+
 const usage = `Usage: gna <command>
 
+  version                                 print the build version
   serve                                   watch subscriptions (the default)
   key generate                            print a new GNA_SECRET_KEY
   google client set --id ID               store the Google OAuth client; reads the secret from stdin
@@ -78,6 +81,9 @@ func main() {
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
 	cmd := strings.Join(args[:min(len(args), 2)], " ")
 	switch {
+	case cmd == "version":
+		fmt.Fprintln(out, version)
+		return nil
 	case len(args) == 0 || args[0] == "serve":
 		return serve(ctx)
 	case cmd == "key generate":

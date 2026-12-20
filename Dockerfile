@@ -4,10 +4,11 @@ FROM golang:1.27.5-trixie AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+COPY VERSION ./VERSION
 COPY cmd ./cmd
 COPY internal ./internal
 # modernc.org/sqlite is pure Go, so the binary is static and needs no libc.
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gna ./cmd/gna
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=v$(cat VERSION)" -o /out/gna ./cmd/gna
 
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /out/gna /gna
