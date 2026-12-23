@@ -189,14 +189,23 @@ func (s *Store) Cursor(ctx context.Context, subscriptionID int64) (*Cursor, erro
 	return &c, err
 }
 
+// putCursor returns ErrConflict when sub is no longer active or changed since it was read,
+// so a worker that has not been reloaded yet cannot bring a cleared cursor back.
 func (s *Store) putCursor(ctx context.Context, db querier, sub subscription.Subscription, position string, at time.Time) error {
-	_, err := s.exec(ctx, db, `
+	lock := ""
+	if s.postgres {
+		lock = " FOR SHARE" // SQLite already holds the write lock
+	}
+	n, err := s.exec(ctx, db, `
 		INSERT INTO subscription_cursor (subscription_id, spec_hash, position, synced_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		SELECT id, ?, ?, ?, ?, ? FROM subscription WHERE id = ? AND version = ? AND status = 'active'`+lock+`
 		ON CONFLICT (subscription_id) DO UPDATE SET
 			spec_hash = excluded.spec_hash, position = excluded.position,
 			synced_at = excluded.synced_at, updated_at = excluded.updated_at`,
-		sub.ID, sub.SpecHash, position, s.ts(at), s.ts(at), s.ts(at))
+		sub.SpecHash, position, s.ts(at), s.ts(at), s.ts(at), sub.ID, sub.Version)
+	if err == nil && n == 0 {
+		err = ErrConflict
+	}
 	return err
 }
 
@@ -415,10 +424,18 @@ func (s *Store) PendingEvents(ctx context.Context, subscriptionID int64) ([]Even
 	return s.events(ctx, `e.subscription_id = ? AND e.status = ? ORDER BY e.id`, subscriptionID, StatusPending)
 }
 
+// Pending says whether an event still waits to be sent; archiving can cancel it meanwhile.
+func (s *Store) Pending(ctx context.Context, id int64) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM event WHERE id = ? AND status = ?`), id, StatusPending).Scan(&n)
+	return n > 0, err
+}
+
+// MarkDelivered also counts for an event that was cancelled while it was being sent.
 func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
 	now := s.ts(time.Now())
 	_, err := s.exec(ctx, s.db, `UPDATE event SET status = ?, attempts = attempts + 1, last_error = '',
-		delivered_at = ?, updated_at = ? WHERE id = ? AND status = ?`, StatusDelivered, now, now, id, StatusPending)
+		delivered_at = ?, updated_at = ? WHERE id = ? AND status <> ?`, StatusDelivered, now, now, id, StatusDelivered)
 	return err
 }
 
@@ -427,8 +444,8 @@ func (s *Store) MarkFailed(ctx context.Context, id int64, cause error) error {
 	if len(msg) > 500 {
 		msg = msg[:500]
 	}
-	_, err := s.exec(ctx, s.db, `UPDATE event SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?`,
-		msg, s.ts(time.Now()), id)
+	_, err := s.exec(ctx, s.db, `UPDATE event SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		msg, s.ts(time.Now()), id, StatusPending)
 	return err
 }
 

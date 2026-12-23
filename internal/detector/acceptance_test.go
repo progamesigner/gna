@@ -301,6 +301,56 @@ func TestReusedSlugKeepsDetecting(t *testing.T) {
 	})
 }
 
+// A poll can fire between `disable` and the next reload. It must not leave a cursor that
+// `enable` would continue from.
+func TestEnableTakesAFreshBaseline(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		m := &watch.Manager{FilterKeys: map[string]string{"gmail": "label"}, Store: e.db, Tick: e.d.Tick, Poll: time.Hour,
+			Backoff: watch.Backoff{Base: 10 * time.Millisecond, Max: 50 * time.Millisecond}, Log: quiet}
+		defer m.StopAll()
+		m.Reload(e.ctx)
+		eventually(t, "baseline", e.hasCursor)
+
+		e.setStatus(subscription.StatusDisabled)
+		_, _ = m.Worker("personal", "billing").TickNow(e.ctx)
+		m.Reload(e.ctx)
+		e.gmail.Add("while-disabled", []string{label}, time.Time{})
+
+		e.setStatus(subscription.StatusActive)
+		m.Reload(e.ctx)
+		if _, err := m.Worker("personal", "billing").TickNow(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.events(); len(got) != 0 {
+			t.Fatalf("mail from the disabled period was reported: %+v", got)
+		}
+	})
+}
+
+// Another replica may still run the old spec; it must not undo the new baseline.
+func TestStaleWorkerCannotMoveTheCursor(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		stale := e.sub
+		e.tick(baseline)
+		r, _ := e.db.SubscriptionBySlug(e.ctx, "personal", "billing")
+		r.Spec, _ = subscription.EncodeSpec("label", "Label_new")
+		r, err := e.db.UpdateSubscription(e.ctx, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.sub, _ = r.Subscription("label")
+		e.tick(baseline)
+		id := e.gmail.Add("thread-a", []string{"Label_new"}, time.Time{})
+		_, _ = e.d.Tick(e.ctx, stale)
+		e.tick(events(1))
+		if got := e.messageIDs(); !slices.Equal(got, []string{id}) {
+			t.Fatalf("reported %v", got)
+		}
+	})
+}
+
 func TestAllHistoryPagesAreFollowed(t *testing.T) {
 	each(t, func(e *env) {
 		t := e.t

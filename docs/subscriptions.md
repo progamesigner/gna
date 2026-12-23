@@ -112,9 +112,9 @@ of events per status, the sinks and a count of connectors. `events` and
 `notices` show the newest first, 20 unless `--limit` says otherwise. All three
 only read.
 
-An event's status is `shadow` (recorded, never sent), `pending` (waiting to be
-sent) or `delivered`. A notice is one of `subscription_paused`,
-`cursor_expired` and `connector_revoked`.
+An event's status is `shadow` (recorded in Shadow mode, or cancelled by
+archiving), `pending` (waiting to be sent) or `delivered`. A notice is one of
+`subscription_paused`, `cursor_expired` and `connector_revoked`.
 
 `serve` also logs one JSON line with the message `detected` for every event.
 
@@ -142,7 +142,7 @@ under. The source cannot change.
 ```sh
 gna subscription disable personal:billing      # stops it and clears its cursor
 gna subscription enable personal:billing       # takes a fresh baseline
-gna subscription archive personal:billing      # final; keeps its events
+gna subscription archive personal:billing      # final; cancels unsent events
 ```
 
 All three accept `--if-version`.
@@ -156,7 +156,9 @@ takes the slug starts with a baseline of its own, and what the archived one
 reported does not hold it back.
 
 Pending events are sent only while their subscription runs. They wait while it
-is disabled or paused, and are never sent once it is archived.
+is disabled or paused. Archiving cancels them: they stay in `gna events` as
+`shadow`, with the reason under `LAST ERROR`. An event that is being sent at
+that moment may still reach Huginn, but Gná does not try it again.
 
 ## Paused subscriptions
 

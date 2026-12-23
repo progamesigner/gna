@@ -89,8 +89,9 @@ timeout per event. An event that makes Huginn hang every time therefore holds
 back the ones after it.
 
 Pending events wait while their subscription is disabled or paused, because
-nothing polls it. If you change a subscription's trigger, the events that are
-still pending go to the sink of the trigger they were recorded under.
+nothing polls it. Archiving the subscription cancels them. If you change a
+subscription's trigger, the events that are still pending go to the sink of
+the trigger they were recorded under.
 
 ## List and remove
 

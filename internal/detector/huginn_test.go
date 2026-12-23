@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/progamesigner/gna/internal/huginn"
 	"github.com/progamesigner/gna/internal/source"
 	"github.com/progamesigner/gna/internal/store"
+	"github.com/progamesigner/gna/internal/storetest"
 	"github.com/progamesigner/gna/internal/subscription"
 )
 
@@ -207,6 +209,66 @@ func TestHungSinkDoesNotDelayDetection(t *testing.T) {
 			t.Fatalf("requests = %+v", r)
 		}
 	})
+}
+
+// Archiving cancels what was not sent yet. The send in flight may finish, but is not retried,
+// and a later subscription with the same slug still sends its own events.
+func TestArchiveCancelsUnsentEvents(t *testing.T) {
+	for answer, want := range map[int]string{http.StatusAccepted: store.StatusDelivered, http.StatusServiceUnavailable: store.StatusShadow} {
+		t.Run(want, func(t *testing.T) {
+			each(t, func(e *env) {
+				t := e.t
+				var keys []string
+				h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodPost {
+						return
+					}
+					keys = append(keys, r.Header.Get("Idempotency-Key"))
+					if len(keys) > 1 {
+						w.WriteHeader(http.StatusAccepted)
+						return
+					}
+					e.setStatus(subscription.StatusArchived)
+					w.WriteHeader(answer)
+				}))
+				t.Cleanup(h.Close)
+				if err := e.db.PutSink(e.ctx, e.sub.Identity, e.sub.Trigger, huginn.Kind, h.URL, "trigger-token"); err != nil {
+					t.Fatal(err)
+				}
+				e.d.Sink = huginn.FromStore(e.db, nil)
+				record := func(items ...string) []store.Event {
+					var changes []store.Change
+					for _, i := range items {
+						changes = append(changes, store.Change{Item: i, Object: i})
+					}
+					recorded, err := e.db.Record(e.ctx, e.sub, changes, "1000", time.Now(), store.StatusPending)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return recorded
+				}
+				sent := []string{record("1", "2")[0].IdempotencyKey}
+				for range 2 { // the worker keeps ticking until the next reload
+					_, _ = e.d.Tick(e.ctx, e.sub)
+				}
+				if !slices.Equal(keys, sent) {
+					t.Fatalf("sent %v, want %v", keys, sent)
+				}
+				got := e.events()
+				if got[0].Status != want || got[1].Status != store.StatusShadow || got[1].Attempts != 0 ||
+					!strings.Contains(got[1].LastError, "archived") {
+					t.Fatalf("events = %+v", got)
+				}
+
+				e.sub = storetest.Subscription(t, e.db, "personal", "billing", "me@example.com", label, "gmail-billing")
+				sent = append(sent, record("1")[0].IdempotencyKey)
+				e.tick(events(0))
+				if got := e.events(); !slices.Equal(keys, sent) || got[0].Status != store.StatusDelivered {
+					t.Fatalf("sent %v, want %v; events = %+v", keys, sent, got)
+				}
+			})
+		})
+	}
 }
 
 // A sink serves exactly one identity and trigger; any other pair stays in Shadow mode.

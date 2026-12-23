@@ -396,6 +396,32 @@ func TestSubscriptionVersionsAndArchive(t *testing.T) {
 	})
 }
 
+// v0.1.0 could store a cursor for a disabled subscription; enabling it still starts afresh.
+func TestEnableClearsALeftoverCursor(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		db := storetest.Open(t, dsn)
+		ctx := t.Context()
+		sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+		r, _ := db.SubscriptionBySlug(ctx, "personal", "billing")
+		r.Status = subscription.StatusDisabled
+		r, err := db.UpdateSubscription(ctx, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB(t, dsn).Exec(`INSERT INTO subscription_cursor (subscription_id, spec_hash, position, synced_at)
+			VALUES (` + strconv.FormatInt(sub.ID, 10) + `, '` + sub.SpecHash + `', '1', '2026-01-01T00:00:00.000Z')`); err != nil {
+			t.Fatal(err)
+		}
+		r.Status = subscription.StatusActive
+		if _, err := db.UpdateSubscription(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		if c, _ := db.Cursor(ctx, sub.ID); c != nil {
+			t.Fatalf("enable kept cursor %+v", c)
+		}
+	})
+}
+
 func TestNoticesNameTheirSubject(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, dsn string) {
 		db := storetest.Open(t, dsn)

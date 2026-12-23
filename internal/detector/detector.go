@@ -160,6 +160,12 @@ func (d *Detector) deliverPending(ctx context.Context, sinks sinkFunc, sub subsc
 			}
 			continue
 		}
+		if pending, err := d.Store.Pending(ctx, e.ID); err != nil || !pending {
+			if err != nil {
+				d.Log.Warn("cannot read event", "event", e.ID, "error", err)
+			}
+			continue
+		}
 		if err := sink.Deliver(ctx, e); err != nil {
 			d.Log.Warn("delivery failed", "event", e.ID, "error", err)
 			var noAnswer net.Error

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,7 +57,7 @@ func (r SubscriptionRecord) Subscription(filterKey string) (subscription.Subscri
 		return subscription.Subscription{}, err
 	}
 	return subscription.Subscription{ID: r.ID, Identity: r.Identity, Slug: r.Slug, Source: r.Source,
-		ConnectorID: r.ConnectorID, Account: r.Account, Filter: filter, Trigger: route.Trigger, SpecHash: hash}, nil
+		ConnectorID: r.ConnectorID, Account: r.Account, Filter: filter, Trigger: route.Trigger, SpecHash: hash, Version: r.Version}, nil
 }
 
 func nullText(s string) any {
@@ -150,15 +151,23 @@ func (s *Store) Subscriptions(ctx context.Context, identity string, statuses ...
 }
 
 // UpdateSubscription writes r's connector, spec, route and status if the row is still
-// at r.Version, and bumps the version. Leaving active (disabled, archived) clears the
-// cursor in the same transaction, so a later start takes a fresh baseline. An archived
-// subscription is final.
+// at r.Version, and bumps the version. Leaving or entering active clears the cursor in
+// the same transaction, so a start takes a fresh baseline. An archived subscription is
+// final, and its events that were not sent yet are cancelled: they go back to shadow.
 func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (SubscriptionRecord, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return SubscriptionRecord{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var was string
+	err = tx.QueryRowContext(ctx, s.q(`SELECT status FROM subscription WHERE id = ?`), r.ID).Scan(&was)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SubscriptionRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return SubscriptionRecord{}, err
+	}
 	now := time.Now()
 	var archived any
 	if r.Status == subscription.StatusArchived {
@@ -173,16 +182,15 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 		return SubscriptionRecord{}, err
 	}
 	if n == 0 {
-		var found int
-		if err := tx.QueryRowContext(ctx, s.q(`SELECT count(*) FROM subscription WHERE id = ?`), r.ID).Scan(&found); err != nil {
-			return SubscriptionRecord{}, err
-		}
-		if found == 0 {
-			return SubscriptionRecord{}, ErrNotFound
-		}
 		return SubscriptionRecord{}, ErrConflict
 	}
-	if r.Status != subscription.StatusActive {
+	if r.Status == subscription.StatusArchived {
+		if _, err := s.exec(ctx, tx, `UPDATE event SET status = ?, last_error = ?, updated_at = ? WHERE subscription_id = ? AND status = ?`,
+			StatusShadow, "cancelled: the subscription was archived", s.ts(now), r.ID, StatusPending); err != nil {
+			return SubscriptionRecord{}, err
+		}
+	}
+	if r.Status != subscription.StatusActive || was != subscription.StatusActive {
 		if _, err := s.exec(ctx, tx, `DELETE FROM subscription_cursor WHERE subscription_id = ?`, r.ID); err != nil {
 			return SubscriptionRecord{}, err
 		}

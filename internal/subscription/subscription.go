@@ -41,6 +41,8 @@ type Subscription struct {
 	Trigger string
 	// SpecHash fingerprints what the cursor depends on; a change starts a fresh baseline.
 	SpecHash string
+	// Version is the row's version when it was read; the cursor moves only while it holds.
+	Version int
 }
 
 func (s Subscription) Key() string { return s.Identity + ":" + s.Slug }
