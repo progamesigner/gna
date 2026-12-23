@@ -24,8 +24,8 @@ type Backoff struct {
 // Delay grows exponentially with the failure count, up to Max, plus up to 20% jitter.
 func (b Backoff) Delay(failures int) time.Duration {
 	d := b.Max
-	if failures-1 < 30 {
-		d = min(b.Max, b.Base<<(failures-1))
+	if n := failures - 1; b.Base <= b.Max>>n {
+		d = b.Base << n
 	}
 	return d + time.Duration(rand.Int64N(int64(d)/5+1))
 }

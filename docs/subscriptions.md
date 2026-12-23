@@ -174,6 +174,9 @@ A paused subscription keeps its cursor and resumes by itself once the cause is
 fixed. Gná writes a `subscription_paused` notice when the pause starts, when
 its reason changes, and again each time `serve` starts while it lasts.
 
+When Gná cannot read its own database for a moment, nothing pauses. Running
+subscriptions keep running, and `serve` tries again at the next reload.
+
 A poll that fails for another reason, such as an error from Gmail, is retried
 after `GNA_BACKOFF_BASE`, doubling up to `GNA_BACKOFF_MAX`. The cursor stays
 where it was. These failures appear in the log of `serve` and not in

@@ -28,6 +28,8 @@ var (
 	ErrNotFound = errors.New("store: not found")
 	// ErrConflict means the row changed since it was read (its version moved on).
 	ErrConflict = errors.New("store: changed since read; read it again")
+	// ErrUnreadable means a read failed, so its answer is unknown.
+	ErrUnreadable = errors.New("store: cannot read")
 )
 
 type Store struct {

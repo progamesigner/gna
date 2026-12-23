@@ -86,4 +86,10 @@ func TestBackoffGrowsToTheCap(t *testing.T) {
 	if d := b.Delay(1000); d > time.Second+time.Second/5 {
 		t.Fatalf("Delay(1000) = %v", d)
 	}
+	b = watch.Backoff{Base: time.Minute, Max: 5 * time.Minute}
+	for n := 1; n < 100; n++ { // a large base must not overflow
+		if d := b.Delay(n); d < b.Base || d > b.Max+b.Max/5 {
+			t.Fatalf("Base %v: Delay(%d) = %v", b.Base, n, d)
+		}
+	}
 }

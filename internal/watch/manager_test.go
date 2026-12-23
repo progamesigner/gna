@@ -174,6 +174,28 @@ func TestUnreadableDatabaseKeepsWorkers(t *testing.T) {
 	}
 }
 
+// The connection can also drop after the subscriptions were read, before the connector is.
+func TestUnreadableConnectorKeepsWorkers(t *testing.T) {
+	f := newFixture(t)
+	google := &connector.Google{Store: f.db}
+	down := false
+	f.m.Check = func(ctx context.Context, sub subscription.Subscription) error {
+		if down {
+			gone, cancel := context.WithCancel(ctx)
+			cancel()
+			ctx = gone
+		}
+		return google.Check(ctx, sub.Identity, sub.Account, []string{gmail.ScopeMetadata})
+	}
+	f.reload("billing")
+	f.waitCursor()
+	down = true
+	f.reload("billing")
+	if n := f.notices(); len(n) != 0 {
+		t.Fatalf("notices = %+v", n)
+	}
+}
+
 func TestChangedSubscriptionRestartsWithFreshBaseline(t *testing.T) {
 	f := newFixture(t)
 	f.reload("billing")

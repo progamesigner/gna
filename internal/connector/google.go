@@ -293,14 +293,15 @@ func (g *Google) forget(account string) {
 	g.mu.Unlock()
 }
 
-// Check says why a source needing scopes cannot read account now, or nil.
+// Check says why a source needing scopes cannot read account now, or nil. It returns
+// store.ErrUnreadable when the database does not say.
 func (g *Google) Check(ctx context.Context, identity, account string, scopes []string) error {
 	c, err := g.Store.Connector(ctx, store.ConnectorRef(KindGoogle, account))
 	if errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("no Google connector for %s", account)
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", store.ErrUnreadable, err)
 	}
 	if c.Identity != identity {
 		return fmt.Errorf("subscription identity %s cannot read connector %s owned by identity %s", identity, c.Ref(), c.Identity)

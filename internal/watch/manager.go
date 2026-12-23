@@ -2,6 +2,7 @@ package watch
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"sync"
@@ -22,7 +23,8 @@ import (
 type Manager struct {
 	// FilterKeys maps each source kind to its spec's filter key, e.g. "gmail" to "label".
 	FilterKeys map[string]string
-	// Check says why sub cannot run now, or nil when it can.
+	// Check says why sub cannot run now, or nil when it can. store.ErrUnreadable means it
+	// cannot tell, so nothing stops or starts.
 	Check   func(context.Context, subscription.Subscription) error
 	Store   *store.Store
 	Tick    TickFunc
@@ -170,7 +172,11 @@ func (m *Manager) Plan(ctx context.Context) (Plan, error) {
 			continue
 		}
 		if m.Check != nil {
-			if err := m.Check(ctx, sub); err != nil {
+			err := m.Check(ctx, sub)
+			if errors.Is(err, store.ErrUnreadable) {
+				return Plan{}, err
+			}
+			if err != nil {
 				pause(err)
 				continue
 			}
