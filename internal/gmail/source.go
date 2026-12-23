@@ -77,17 +77,15 @@ func changes(records []*api.History, label string) []store.Change {
 // list the label newest first and keep unreported messages that arrived after the last
 // good sync minus the skew. Older mail is never reported.
 func (s *Source) resync(ctx context.Context, c *Client, sub subscription.Subscription, cursor *store.Cursor) (source.Result, error) {
-	if err := s.Store.Notice(ctx, store.Notice{Kind: store.NoticeCursorExpired, SubscriptionID: sub.ID,
-		Detail: fmt.Sprintf("history %s expired; resyncing", cursor.Position)}); err != nil {
-		return source.Result{}, err
-	}
+	notices := []store.Notice{{Kind: store.NoticeCursorExpired, SubscriptionID: sub.ID,
+		Detail: fmt.Sprintf("history %s expired; resynced", cursor.Position)}}
 	version, err := c.Profile(ctx)
 	if err != nil {
 		return source.Result{}, err
 	}
 	since := cursor.SyncedAt.Add(-s.ResyncSkew).UnixMilli()
 	var found []store.Change
-	token := ""
+	token, complete := "", false
 scan:
 	for range max(s.MaxResyncPages, 1) {
 		msgs, next, err := c.Messages(ctx, sub.Filter, token)
@@ -110,16 +108,22 @@ scan:
 				return source.Result{}, fmt.Errorf("message %s: missing internalDate", m.Id)
 			}
 			if meta.InternalDate < since {
+				complete = true
 				break scan
 			}
 			found = append(found, store.Change{Item: m.Id, Object: meta.ThreadId})
 		}
 		if next == "" {
+			complete = true
 			break
 		}
 		token = next
 	}
+	if !complete {
+		notices = append(notices, store.Notice{Kind: store.NoticeCursorExpired, SubscriptionID: sub.ID,
+			Detail: fmt.Sprintf("resync stopped after %d pages; older mail may be missing", s.MaxResyncPages)})
+	}
 	// Pages arrive newest first; report oldest first, as history does.
 	slices.Reverse(found)
-	return source.Result{Version: version, Changes: found}, nil
+	return source.Result{Version: version, Changes: found, Notices: notices}, nil
 }

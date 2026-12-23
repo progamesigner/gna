@@ -16,6 +16,8 @@ type Result struct {
 	Version  string
 	// Changes since the cursor, oldest first. Items already reported are skipped later.
 	Changes []store.Change
+	// Notices are what a person should hear about, once the cursor has moved to Version.
+	Notices []store.Notice
 }
 
 type Source interface {

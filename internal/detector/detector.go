@@ -64,6 +64,11 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	if err != nil {
 		return Outcome{}, err
 	}
+	for _, n := range res.Notices {
+		if err := d.Store.Notice(ctx, n); err != nil {
+			d.Log.Error("cannot record notice", "kind", n.Kind, "subscription", sub.Key(), "error", err)
+		}
+	}
 	// The Shadow record: the event row plus one structured log line.
 	for _, e := range events {
 		d.Log.Info("detected",

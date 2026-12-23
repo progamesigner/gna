@@ -70,16 +70,19 @@ that much later than the mail.
 Gmail keeps its change history for a limited time. If a cursor is older than
 that, Gná resyncs:
 
-1. It writes a `cursor_expired` notice.
-2. It lists the label, newest first, and reports the messages it has not
+1. It lists the label, newest first, and reports the messages it has not
    reported before that arrived after the last successful poll, minus
    `GNA_RESYNC_SKEW` (five minutes by default).
-3. It stores a fresh cursor.
+2. It stores the events and a fresh cursor.
+3. It writes a `cursor_expired` notice.
 
 A resync reads at most the 1,000 newest messages of the label. If more than
-that arrived during the gap, the older ones are not reported, and no notice
-says so. A resync that fails halfway is tried again and can leave more than
-one notice.
+that arrived during the gap, the older ones are not reported, and a second
+`cursor_expired` notice says that older mail may be missing.
+
+A resync that fails is tried again. It leaves an error in the log of `serve`
+and no notice, and `gna status` keeps showing the old time under `SYNCED`. If
+`serve` stops between steps 2 and 3, the notices are lost, but no events are.
 
 ## Check before you rely on it
 

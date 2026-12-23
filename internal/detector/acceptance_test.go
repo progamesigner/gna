@@ -4,7 +4,10 @@ package detector_test
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -362,6 +365,67 @@ func TestAllHistoryPagesAreFollowed(t *testing.T) {
 		e.tick(events(5))
 		if got := e.messageIDs(); !slices.Equal(got, ids) {
 			t.Fatalf("reported %v, want %v", got, ids)
+		}
+	})
+}
+
+// Only a resync that moved the cursor leaves its notice: not a failed one, nor a dry run.
+func TestExpiredCursorLeavesOneNotice(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		e.gmail.ExpireHistory()
+		e.gmail.Add("thread-a", []string{label}, time.Time{})
+		if p, err := e.d.DryRun(e.ctx, e.sub); err != nil || len(p.Events) != 1 {
+			t.Fatalf("dry run = %+v, %v", p, err)
+		}
+		working := e.d.Sources
+		gm := *working["gmail"].(*gmail.Source)
+		gm.Client = func(string) *gmail.Client {
+			c := e.gmail.Client()
+			c.Retries, c.HTTP = 0, &http.Client{Transport: noMessages{}}
+			return c
+		}
+		e.d.Sources = map[string]source.Source{"gmail": &gm}
+		for range 2 {
+			if _, err := e.d.Tick(e.ctx, e.sub); err == nil {
+				t.Fatal("want a failed resync")
+			}
+		}
+		if n, _ := e.db.Notices(e.ctx); len(n) != 0 {
+			t.Fatalf("notices before the resync = %+v", n)
+		}
+		e.d.Sources = working
+		e.tick(events(1))
+		if n, _ := e.db.Notices(e.ctx); len(n) != 1 || n[0].Kind != store.NoticeCursorExpired {
+			t.Fatalf("notices = %+v", n)
+		}
+	})
+}
+
+// noMessages is a Gmail that cannot list messages.
+type noMessages struct{}
+
+func (noMessages) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, "/messages") {
+		return nil, errors.New("connection reset")
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// A resync reads a limited number of pages. When mail may lie beyond them, a notice says so.
+func TestResyncBeyondTheLimitLeavesANotice(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		e.gmail.ExpireHistory()
+		for range 25 { // the fake lists 2 per page, so 10 pages hold 20
+			e.gmail.Add("", []string{label}, time.Time{})
+		}
+		e.tick(events(20))
+		notices, _ := e.db.Notices(e.ctx)
+		if !slices.ContainsFunc(notices, func(n store.Notice) bool { return strings.Contains(n.Detail, "older mail may be missing") }) {
+			t.Fatalf("5 messages were dropped; notices = %+v", notices)
 		}
 	})
 }
