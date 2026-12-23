@@ -3,14 +3,18 @@ package detector_test
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/progamesigner/gna/internal/gmail"
 	"github.com/progamesigner/gna/internal/huginn"
+	"github.com/progamesigner/gna/internal/source"
 	"github.com/progamesigner/gna/internal/store"
 	"github.com/progamesigner/gna/internal/subscription"
 )
@@ -31,6 +35,9 @@ type fakeHuginn struct {
 func newFakeHuginn(t *testing.T) *fakeHuginn {
 	f := &fakeHuginn{status: http.StatusAccepted}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" && r.Header.Get("Authorization") == "" {
+			return // not from Gná: some hosts probe every new local port
+		}
 		var p huginn.Payload
 		_ = json.NewDecoder(r.Body).Decode(&p)
 		f.mu.Lock()
@@ -129,6 +136,75 @@ func TestFailedDeliveryRetriesWithTheSameKey(t *testing.T) {
 		}
 		if got := e.events(); got[0].Status != store.StatusDelivered || got[0].Attempts != 2 {
 			t.Fatalf("event = %+v", got[0])
+		}
+	})
+}
+
+// Huginn answers 202. A page in front of it, such as an access proxy's login, does not count.
+func TestOnlyHuginnsAnswerCountsAsDelivered(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		h := newFakeHuginn(t)
+		login := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/login" {
+				http.Redirect(w, r, "/login", http.StatusFound)
+			}
+		}))
+		t.Cleanup(login.Close)
+		if err := e.db.PutSink(e.ctx, e.sub.Identity, e.sub.Trigger, huginn.Kind, login.URL, "trigger-token"); err != nil {
+			t.Fatal(err)
+		}
+		e.d.Sink = huginn.FromStore(e.db, nil)
+		e.tick(baseline)
+		e.gmail.Add("thread-a", []string{label}, time.Time{})
+		e.tick(events(1))
+		if got := e.events()[0]; got.Status != store.StatusPending || got.LastError != "huginn: HTTP 302" {
+			t.Fatalf("after a redirect: %+v", got)
+		}
+
+		e.useHuginn(h)
+		h.set(http.StatusOK)
+		e.tick(events(0))
+		if got := e.events()[0]; got.Status != store.StatusPending || got.LastError != "huginn: HTTP 200" {
+			t.Fatalf("after a 200: %+v", got)
+		}
+	})
+}
+
+// A Huginn that never answers costs one timeout before the source is read, not one per event.
+func TestHungSinkDoesNotDelayDetection(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		var sends atomic.Int64
+		hung := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			sends.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body) // so the server notices the client leaving
+			<-r.Context().Done()
+		}))
+		t.Cleanup(hung.Close)
+		if err := e.db.PutSink(e.ctx, e.sub.Identity, e.sub.Trigger, huginn.Kind, hung.URL, "trigger-token"); err != nil {
+			t.Fatal(err)
+		}
+		e.d.Sink = huginn.FromStore(e.db, &http.Client{Timeout: 100 * time.Millisecond})
+		if _, err := e.db.Record(e.ctx, e.sub, []store.Change{{Item: "1", Object: "1"}, {Item: "2", Object: "2"}, {Item: "3", Object: "3"}},
+			"1000", time.Now(), store.StatusPending); err != nil {
+			t.Fatal(err)
+		}
+		gm := *e.d.Sources["gmail"].(*gmail.Source)
+		client, before := gm.Client, int64(0)
+		gm.Client = func(account string) *gmail.Client { before = sends.Load(); return client(account) }
+		e.d.Sources = map[string]source.Source{"gmail": &gm}
+		e.tick(events(0))
+		if before != 1 {
+			t.Fatalf("%d sends timed out before Gmail was read", before)
+		}
+
+		// Nothing is given up: every event arrives once Huginn answers.
+		h := newFakeHuginn(t)
+		e.useHuginn(h)
+		e.tick(events(0))
+		if r := h.requests(); len(r) != 3 {
+			t.Fatalf("requests = %+v", r)
 		}
 	})
 }

@@ -98,13 +98,15 @@ func (s *Sink) Deliver(ctx context.Context, e store.Event) error {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	res, err := client.Do(req)
+	direct := *client // a followed redirect would turn the POST into a GET
+	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := direct.Do(req)
 	if err != nil {
 		return fmt.Errorf("huginn: %w", err)
 	}
 	defer res.Body.Close()
 	_, _ = io.Copy(io.Discard, res.Body)
-	if res.StatusCode < 200 || res.StatusCode > 299 {
+	if res.StatusCode != http.StatusAccepted {
 		return fmt.Errorf("huginn: HTTP %d", res.StatusCode)
 	}
 	return nil

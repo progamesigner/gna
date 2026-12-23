@@ -5,8 +5,10 @@ package detector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"time"
 
 	"github.com/progamesigner/gna/internal/source"
@@ -138,14 +140,19 @@ func (d *Detector) sinks() sinkFunc {
 }
 
 // Each pending event goes to the sink of the trigger it was recorded for. Delivery
-// failures never block detection; the event stays pending for the next tick.
+// failures never block detection; the event stays pending for the next tick. After a
+// sink gives no answer at all, its other events wait too instead of timing out in turn.
 func (d *Detector) deliverPending(ctx context.Context, sinks sinkFunc, sub subscription.Subscription) {
 	events, err := d.Store.PendingEvents(ctx, sub.ID)
 	if err != nil {
 		d.Log.Warn("cannot read pending events", "subscription", sub.Key(), "error", err)
 		return
 	}
+	silent := map[string]bool{}
 	for _, e := range events {
+		if silent[e.Trigger] {
+			continue
+		}
 		sink, err := sinks(ctx, e.Identity, e.Trigger)
 		if err != nil || sink == nil {
 			if err != nil {
@@ -155,6 +162,8 @@ func (d *Detector) deliverPending(ctx context.Context, sinks sinkFunc, sub subsc
 		}
 		if err := sink.Deliver(ctx, e); err != nil {
 			d.Log.Warn("delivery failed", "event", e.ID, "error", err)
+			var noAnswer net.Error
+			silent[e.Trigger] = errors.As(err, &noAnswer)
 			err = d.Store.MarkFailed(ctx, e.ID, err)
 		} else {
 			err = d.Store.MarkDelivered(ctx, e.ID)

@@ -69,9 +69,11 @@ agent that needs them has to fetch the message with access of its own.
 
 ## Delivery and retries
 
-Any 2xx answer marks the event `delivered`. After any other answer, or none
-within 60 seconds, the event stays `pending`. Gná counts the attempt and keeps
-the error, and both appear in `gna events`.
+Only the answer 202, which Huginn gives when it accepts an event, marks the
+event `delivered`. Gná does not follow redirects, so `--url` has to be the
+address where Huginn itself answers. After any other answer, or none within 60
+seconds, the event stays `pending`. Gná counts the attempt and keeps the
+error, and both appear in `gna events`.
 
 Gná tries pending events again at every poll of their subscription, with the
 same `Idempotency-Key` and no limit on attempts. Huginn can receive the same
@@ -80,6 +82,11 @@ it tells them apart.
 
 A delivery that fails does not hold detection back. Gná keeps recording new
 events while Huginn is down and sends them in order once it answers.
+
+When a request gets no answer at all, the subscription's other events for that
+trigger wait for the next try, so that a Huginn that hangs does not cost one
+timeout per event. An event that makes Huginn hang every time therefore holds
+back the ones after it.
 
 Pending events wait while their subscription is disabled or paused, because
 nothing polls it. If you change a subscription's trigger, the events that are
