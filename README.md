@@ -132,6 +132,7 @@ and connectors within a minute and needs no restart.
 | Send events to Huginn, see the request it receives, or go back to Shadow mode | [Sending events to Huginn](docs/huginn.md) |
 | Set the environment, choose a database, run the container and upgrade | [Deployment](docs/deployment.md) |
 | Change the code, run the checks or cut a release | [Development](docs/development.md) |
+| Change the code with a coding agent | [AGENTS.md](AGENTS.md) |
 
 ## Development
 
