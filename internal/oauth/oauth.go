@@ -103,8 +103,8 @@ type Source struct {
 	TokenURL string
 	HTTP     *http.Client
 	Load     func(context.Context) (Client, Grant, error)
-	// Revoked runs when the provider refuses the refresh token.
-	Revoked func(context.Context, error)
+	// Revoked runs when the provider refuses the grant's refresh token.
+	Revoked func(context.Context, Grant, error)
 
 	mu    sync.Mutex
 	token Token
@@ -128,7 +128,7 @@ func (s *Source) Token(ctx context.Context) (string, error) {
 	token, err := Refresh(ctx, s.HTTP, s.TokenURL, client, grant)
 	if err != nil {
 		if IsRevoked(err) && s.Revoked != nil {
-			s.Revoked(ctx, err)
+			s.Revoked(ctx, grant, err)
 		}
 		return "", err
 	}

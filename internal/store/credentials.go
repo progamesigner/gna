@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -193,6 +194,32 @@ func (s *Store) ConnectorToken(ctx context.Context, ref string, out any) error {
 		return err
 	}
 	return json.Unmarshal(raw, out)
+}
+
+// RevokeConnector marks an active connector revoked if its token is still the refused
+// one, and says whether it did. A token stored since then has not been refused.
+func (s *Store) RevokeConnector(ctx context.Context, ref string, refused any) (bool, error) {
+	kind, account, err := parseRef(ref)
+	if err != nil {
+		return false, err
+	}
+	token, err := json.Marshal(refused)
+	if err != nil {
+		return false, err
+	}
+	var sealed string
+	if err := s.db.QueryRowContext(ctx, s.q(`SELECT sealed_token FROM connector WHERE kind = ? AND account = ?`),
+		kind, account).Scan(&sealed); err != nil || sealed == "" {
+		return false, err
+	}
+	stored, err := s.box.Open("connector:"+ConnectorRef(kind, account), sealed)
+	if err != nil || !bytes.Equal(stored, token) {
+		return false, err
+	}
+	n, err := s.exec(ctx, s.db, `UPDATE connector SET status = ?, updated_at = ?
+		WHERE kind = ? AND account = ? AND sealed_token = ? AND status = ?`,
+		ConnectorRevoked, s.ts(time.Now()), kind, account, sealed, ConnectorActive)
+	return n > 0, err
 }
 
 // MarkConnector records a verification result: active and verified now, or revoked.

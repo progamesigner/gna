@@ -232,7 +232,7 @@ func (g *Google) Verify(ctx context.Context, id string) error {
 	}
 	token, err := oauth.Refresh(ctx, g.HTTP, g.tokenURL(), client, grant)
 	if oauth.IsRevoked(err) {
-		_ = g.Store.MarkConnector(ctx, id, store.ConnectorRevoked)
+		_, _ = g.Store.RevokeConnector(ctx, id, grant)
 		return fmt.Errorf("%s: Google refused the token; run `gna connector add google --identity %s --account %s` again", id, c.Identity, c.Account)
 	}
 	if err != nil {
@@ -274,8 +274,10 @@ func (g *Google) Tokens(account string) *oauth.Source {
 		TokenURL: g.tokenURL(),
 		HTTP:     g.HTTP,
 		Load:     func(ctx context.Context) (oauth.Client, oauth.Grant, error) { return g.load(ctx, account) },
-		Revoked: func(ctx context.Context, err error) {
-			_ = g.Store.MarkConnector(ctx, id, store.ConnectorRevoked)
+		Revoked: func(ctx context.Context, refused oauth.Grant, err error) {
+			if revoked, _ := g.Store.RevokeConnector(ctx, id, refused); !revoked {
+				return
+			}
 			if c, readErr := g.Store.Connector(ctx, id); readErr == nil {
 				_ = g.Store.Notice(ctx, store.Notice{Kind: store.NoticeConnectorRevoked, ConnectorID: c.ID, Detail: err.Error()})
 			}

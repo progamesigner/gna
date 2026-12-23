@@ -235,8 +235,10 @@ func TestServingWithARevokedGrantLeavesANotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.g.RefreshToken = "rotated"
-	if _, err := f.c.Tokens(account).Token(context.Background()); !oauth.IsRevoked(err) {
-		t.Fatalf("err = %v", err)
+	for range 3 { // ticks go on until the next reload pauses the subscription
+		if _, err := f.c.Tokens(account).Token(context.Background()); !oauth.IsRevoked(err) {
+			t.Fatalf("err = %v", err)
+		}
 	}
 	n, _ := f.db.Notices(t.Context())
 	if len(n) != 1 || n[0].Kind != "connector_revoked" || n[0].Subject != "google:"+account {
@@ -245,6 +247,50 @@ func TestServingWithARevokedGrantLeavesANotice(t *testing.T) {
 	if c, _ := f.db.Connector(t.Context(), "google:"+account); c.Status != store.ConnectorRevoked {
 		t.Fatalf("status = %s", c.Status)
 	}
+}
+
+// `gna connector add` can finish while a refresh with the old token is still in flight.
+func TestRefusingAnOldGrantKeepsTheNewOne(t *testing.T) {
+	refresh := map[string]func(*fixture) error{
+		"serve":  func(f *fixture) error { _, err := f.c.Tokens(account).Token(t.Context()); return err },
+		"verify": func(f *fixture) error { return f.c.Verify(t.Context(), "google:"+account) },
+	}
+	for name, run := range refresh {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			if _, err := f.add(nil, f.browser("good-code")); err != nil {
+				t.Fatal(err)
+			}
+			f.g.RefreshToken = "rotated"
+			hc := *f.c.HTTP
+			hc.Transport = beforeRequest{hc.Transport, func() {
+				if _, err := f.db.PutConnector(t.Context(), "personal", "google", account, []string{gmail.ScopeMetadata},
+					oauth.Grant{RefreshToken: "rotated"}); err != nil {
+					t.Error(err)
+				}
+			}}
+			f.c.HTTP = &hc
+			if err := run(f); err == nil {
+				t.Fatal("the old token was accepted")
+			}
+			if c, _ := f.db.Connector(t.Context(), "google:"+account); c.Status != store.ConnectorActive {
+				t.Fatalf("the new grant is %s without being tried", c.Status)
+			}
+			if n, _ := f.db.Notices(t.Context()); len(n) != 0 {
+				t.Fatalf("notices = %+v", n)
+			}
+		})
+	}
+}
+
+type beforeRequest struct {
+	next http.RoundTripper
+	run  func()
+}
+
+func (b beforeRequest) RoundTrip(r *http.Request) (*http.Response, error) {
+	b.run()
+	return b.next.RoundTrip(r)
 }
 
 func TestAddNeedsAClient(t *testing.T) {

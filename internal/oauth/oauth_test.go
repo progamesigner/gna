@@ -40,7 +40,7 @@ func TestRevokedRefreshTokenIsReported(t *testing.T) {
 	g := fakegmail.New(t)
 	s := source(g, "revoked")
 	var reported error
-	s.Revoked = func(_ context.Context, err error) { reported = err }
+	s.Revoked = func(_ context.Context, _ oauth.Grant, err error) { reported = err }
 	_, err := s.Token(t.Context())
 	if !oauth.IsRevoked(err) || reported == nil {
 		t.Fatalf("err = %v, reported = %v", err, reported)
