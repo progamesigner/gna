@@ -179,6 +179,9 @@ func TestHungSinkDoesNotDelayDetection(t *testing.T) {
 		t := e.t
 		var sends atomic.Int64
 		hung := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				return // not from Gná: some hosts probe every new local port
+			}
 			sends.Add(1)
 			_, _ = io.Copy(io.Discard, r.Body) // so the server notices the client leaving
 			<-r.Context().Done()
