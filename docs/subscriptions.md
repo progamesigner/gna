@@ -1,0 +1,176 @@
+# Subscriptions and detection
+
+A subscription tells Gná to watch one Gmail label of one account. It belongs
+to an identity and is named `IDENTITY:SLUG`, for example `personal:billing`.
+It also names a trigger, which decides where its events go. Subscriptions live
+in Gná's database.
+
+## Add a subscription
+
+Gmail labels are watched by id. List the ids of an account that already has a
+[connector](connectors.md):
+
+```sh
+gna gmail labels --account me@example.com
+```
+
+Then add the subscription:
+
+```sh
+gna subscription add --identity personal --slug billing --account me@example.com \
+  --label Label_123 --trigger gmail-billing
+```
+
+| Flag | Meaning |
+|---|---|
+| `--identity` | The owner. It must own the account's connector |
+| `--slug` | The name within the identity |
+| `--account` | The Google account to read |
+| `--label` | The Gmail label id. The `gmail.metadata` scope cannot search with a query, so a label is the only filter |
+| `--trigger` | The Huginn trigger the events are for |
+| `--disabled` | Store it without running it |
+| `--source` | What to watch. `gmail` is the default and the only value |
+
+Identities, slugs and triggers use lowercase letters, digits, `_` and `-`,
+start with a letter or digit, and are at most 64 characters long. Gná does not
+check that the label exists.
+
+`serve` reads the subscriptions again every `GNA_RELOAD_INTERVAL`, one minute
+by default, so it needs no restart after any command on this page.
+
+## What is reported
+
+The first poll of a subscription is its baseline. Gná stores the mailbox's
+current history position as the subscription's cursor and reports nothing.
+Mail that already has the label is never reported.
+
+After that, each poll asks Gmail what changed since the cursor and keeps two
+kinds of change: a message added with the label, and the label added to an
+existing message.
+
+- Each message is reported once per subscription, even if the label is removed
+  and added again.
+- New messages of one thread found in the same poll become one event. A later
+  reply becomes a new event for the same thread that lists only the new
+  message.
+- An event holds the thread id, the message ids, the account, the trigger and
+  the history position. It holds no sender, subject or body.
+- Gná stores the events and the new cursor in one database transaction, so a
+  restart or a repeated answer from Gmail does not report a message twice.
+
+What is not reported: a label being removed, mail being deleted or read, and
+mail that got the label while the subscription was disabled.
+
+Gná polls each subscription every `GNA_POLL_INTERVAL`, five minutes by
+default. It does not receive push notifications from Gmail, so an event can be
+that much later than the mail.
+
+## When Gmail no longer has the history
+
+Gmail keeps its change history for a limited time. If a cursor is older than
+that, Gná resyncs:
+
+1. It writes a `cursor_expired` notice.
+2. It lists the label, newest first, and reports the messages it has not
+   reported before that arrived after the last successful poll, minus
+   `GNA_RESYNC_SKEW` (five minutes by default).
+3. It stores a fresh cursor.
+
+A resync reads at most the 1,000 newest messages of the label. If more than
+that arrived during the gap, the older ones are not reported, and no notice
+says so. A resync that fails halfway is tried again and can leave more than
+one notice.
+
+## Check before you rely on it
+
+```sh
+gna subscription check
+gna poll --once --dry-run
+```
+
+`subscription check` reads only the database. For each active subscription it
+prints `ok` with its account, label, trigger and destination (`shadow` or the
+Huginn address), or `paused` with the reason. It exits with an error if any
+would not run.
+
+`poll --once --dry-run` also reads Gmail once for each subscription and lists
+the events a poll would record. For a subscription without a cursor it shows
+the position `serve` would take as its baseline.
+
+Neither moves a cursor, records an event or calls Huginn.
+
+## See what happened
+
+```sh
+gna status
+gna events --identity personal --subscription billing --status shadow --limit 20
+gna notices --identity personal --limit 20
+```
+
+`status` shows each subscription's cursor and when it last synced, its number
+of events per status, the sinks and a count of connectors. `events` and
+`notices` show the newest first, 20 unless `--limit` says otherwise. All three
+only read.
+
+An event's status is `shadow` (recorded, never sent), `pending` (waiting to be
+sent) or `delivered`. A notice is one of `subscription_paused`,
+`cursor_expired` and `connector_revoked`.
+
+`serve` also logs one JSON line with the message `detected` for every event.
+
+Gná never deletes events or notices, and has no command that does.
+
+## Change a subscription
+
+```sh
+gna subscription list [--identity personal] [--all]
+gna subscription update personal:billing --label Label_456 --if-version 1
+```
+
+`update` takes `--account`, `--label` and `--trigger`. Every change raises the
+subscription's `version`, which `list` shows. With `--if-version N` a command
+fails if the subscription is no longer at that version, so two people cannot
+overwrite each other without noticing.
+
+Changing the label or the account starts a fresh baseline at the next poll.
+Mail that arrived in between is not reported. Changing only the trigger keeps
+the cursor. Events that are still pending go to the trigger they were recorded
+under. The source cannot change.
+
+## Stop, restart and archive
+
+```sh
+gna subscription disable personal:billing      # stops it and clears its cursor
+gna subscription enable personal:billing       # takes a fresh baseline
+gna subscription archive personal:billing      # final; keeps its events
+```
+
+All three accept `--if-version`.
+
+A disabled subscription has no cursor, so mail labelled while it was disabled
+is not reported after you enable it.
+
+An archived subscription cannot be changed or brought back. It disappears from
+`list` unless you pass `--all`. Its slug is free again, but pick a new one all
+the same: in this version a subscription that reuses the slug shares event
+keys with the archived one and stops if a message the old one reported turns
+up again.
+
+Pending events are sent only while their subscription runs. They wait while it
+is disabled or paused, and are never sent once it is archived.
+
+## Paused subscriptions
+
+An active subscription pauses when it cannot run: its connector is missing,
+revoked, removed or owned by another identity, the connector lacks the
+`gmail.metadata` scope, or this build cannot read what the subscription
+stores.
+
+A paused subscription keeps its cursor and resumes by itself once the cause is
+fixed. Gná writes a `subscription_paused` notice when the pause starts, when
+its reason changes, and again each time `serve` starts while it lasts.
+
+A poll that fails for another reason, such as an error from Gmail, is retried
+after `GNA_BACKOFF_BASE`, doubling up to `GNA_BACKOFF_MAX`. The cursor stays
+where it was. These failures appear in the log of `serve` and not in
+`gna notices`.

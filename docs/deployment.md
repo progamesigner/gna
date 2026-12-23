@@ -1,0 +1,113 @@
+# Deployment
+
+Gná is one binary. `gna serve` is the long-running process, and the other
+commands are run beside it against the same database. It listens on no port:
+there is no health endpoint and no metrics. It logs JSON lines to standard
+error and stops on SIGINT or SIGTERM.
+
+Run one `gna serve` for each database. The tests do not cover several of them
+sharing one.
+
+## Settings
+
+Everything else, including accounts, subscriptions and tokens, is in the
+database and set with `gna` commands.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GNA_DATABASE_URL` | `/data/gna.db` | A SQLite path, or a `postgres://` or `postgresql://` address |
+| `GNA_SECRET_KEY` | required | 32 bytes in base64. Make one with `gna key generate` |
+| `GNA_POLL_INTERVAL` | `5m` | How often each subscription is polled |
+| `GNA_RELOAD_INTERVAL` | `1m` | How often `serve` reads subscriptions and connectors again |
+| `GNA_RESYNC_SKEW` | `5m` | How far before the last successful poll a [resync](subscriptions.md#when-gmail-no-longer-has-the-history) still reports mail |
+| `GNA_BACKOFF_BASE` | `1s` | The wait after a first failed poll. It doubles with each further failure |
+| `GNA_BACKOFF_MAX` | `5m` | The longest wait between failed polls |
+
+The durations use Go's format, such as `30s` or `5m`, and must be positive.
+Gná adds up to a fifth to each wait after a failure so that subscriptions do
+not retry together.
+
+Only `gna version`, `gna key generate` and `gna help` run without a database
+and a key.
+
+## The secret key
+
+`GNA_SECRET_KEY` encrypts the OAuth client secret, the refresh tokens and the
+sink tokens. Keep it out of the database's backups and give it to every `gna`
+command that uses the database.
+
+With a different key, commands that only list things still work, but anything
+that needs a token fails with `cannot decrypt … (wrong GNA_SECRET_KEY?)`. Gná
+has no command to change the key. If you lose it, store the OAuth client
+again, authorize each account again and set each sink again.
+
+## The database
+
+A value that starts with `postgres://` or `postgresql://` is PostgreSQL.
+Anything else is the path of a SQLite file, which Gná creates if it is
+missing. The directory must exist and be writable.
+
+SQLite runs in write-ahead mode, so the file has `-wal` and `-shm` files
+beside it. Back them up together. Other `gna` commands can use the file while
+`serve` runs.
+
+Every command that opens the database first brings its tables up to date.
+Upgrades only go forward, so back up the database before you run a newer
+version. An older `gna` refuses a database that a newer one has upgraded.
+
+## Binaries
+
+[GitHub Releases](https://github.com/progamesigner/gna/releases) has binaries
+for Linux, macOS and Windows on amd64 and arm64, named
+`gna_<version>_<os>_<arch>`, and a `SHA256SUMS` file. To check a download on
+Linux:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+`gna version` prints the version with a `v` in front, for example `v0.1.0`. A
+binary you built with plain `go build` prints `dev`.
+
+## Container image
+
+The image is `ghcr.io/progamesigner/gna`, for linux/amd64 and linux/arm64.
+A stable release `v0.1.0` is tagged `0.1.0`, `0.1` and `latest`; from version
+1 on there is also a tag for the major version. A prerelease gets only its
+full version.
+
+The image contains only the binary, at `/gna`, and runs as user 65532. Its
+default database is the SQLite file `/data/gna.db`.
+
+The `/data` volume that the image declares belongs to root, so with nothing
+mounted there Gná fails with `unable to open database file`. Mount something
+that user 65532 can write. For a first look, memory is enough:
+
+```sh
+export GNA_SECRET_KEY="$(docker run --rm ghcr.io/progamesigner/gna:latest key generate)"
+docker run --rm --tmpfs /data:uid=65532,gid=65532 -e GNA_SECRET_KEY \
+  ghcr.io/progamesigner/gna:latest status
+```
+
+That database is gone when the container exits. To keep one, mount a
+directory owned by user 65532 at `/data`, or set `GNA_DATABASE_URL` to a
+PostgreSQL address.
+
+## Kubernetes
+
+`deploy/shadow.yaml` is an example Deployment that runs `gna serve` against
+PostgreSQL with a read-only root filesystem. It does not work as it is. Before
+you apply it:
+
+- Replace the image, which is a placeholder.
+- Replace the PostgreSQL host in `GNA_DATABASE_URL`, and the namespace if you
+  do not use `default`.
+- Create a Secret named `gna-shadow` with the keys `GNA_SECRET_KEY` and
+  `GNA_DB_PASSWORD_URI`. The second is the database password, percent-encoded
+  so that it can sit inside an address.
+- Set `replicas` to 1. The file ships with 0.
+
+Run the other commands in the pod, for example
+`kubectl exec -it deploy/gna-shadow -- /gna subscription add …`.
+[Google accounts](connectors.md#from-a-pod-or-over-ssh) says how to finish
+Google's consent from there.
