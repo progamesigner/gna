@@ -41,7 +41,7 @@ For each event Gná sends one request:
 POST https://huginn.example/v1/triggers/gmail-billing
 Authorization: Bearer <the trigger token>
 Content-Type: application/json
-Idempotency-Key: gna:personal:gmail:billing:<thread id>:<newest message id>
+Idempotency-Key: gna:personal:gmail:billing:<subscription id>:<thread id>:<newest message id>
 ```
 
 ```json

@@ -3,6 +3,7 @@ package store_test
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -194,7 +195,7 @@ func TestRecordGroupsByObjectAndNeverRepeats(t *testing.T) {
 		changes := []store.Change{{Item: "m1", Object: "t1"}, {Item: "m2", Object: "t2"}, {Item: "m3", Object: "t1"}, {Item: "m1", Object: "t1"}}
 		events, err := db.Record(ctx, sub, changes, "100", time.Now(), store.StatusShadow)
 		if err != nil || len(events) != 2 || !slices.Equal(events[0].ItemIDs, []string{"m1", "m3"}) ||
-			events[0].IdempotencyKey != "gna:personal:gmail:billing:t1:m3" {
+			events[0].IdempotencyKey != fmt.Sprintf("gna:personal:gmail:billing:%d:t1:m3", sub.ID) {
 			t.Fatalf("events = %+v, %v", events, err)
 		}
 		again, err := db.Record(ctx, sub, changes, "101", time.Now(), store.StatusShadow)
@@ -212,6 +213,35 @@ func TestRecordGroupsByObjectAndNeverRepeats(t *testing.T) {
 		stored, _ := db.Events(ctx, sub.ID)
 		if len(stored) != 2 || stored[1].Subscription != "billing" || stored[1].Identity != "personal" || stored[1].Trigger != "t" {
 			t.Fatalf("stored = %+v", stored)
+		}
+	})
+}
+
+// v0.1.0 stored keys without the subscription id. After an upgrade such an event is resent
+// under its stored key, and its items are not recorded again under a new one.
+func TestEventsStoredUnderOldKeysAreNotRepeated(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		ctx := t.Context()
+		db := storetest.Open(t, dsn)
+		sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+		changes := []store.Change{{Item: "m1", Object: "t1"}, {Item: "m2", Object: "t1"}}
+		if _, err := db.Record(ctx, sub, changes, "1", time.Now(), store.StatusPending); err != nil {
+			t.Fatal(err)
+		}
+		const old = "gna:personal:gmail:billing:t1:m2"
+		if _, err := rawDB(t, dsn).Exec(`UPDATE event SET idempotency_key = '` + old + `'`); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+
+		db = storetest.Open(t, dsn)
+		again, err := db.Record(ctx, sub, append(changes, store.Change{Item: "m3", Object: "t1"}), "2", time.Now(), store.StatusPending)
+		if err != nil || len(again) != 1 || !slices.Equal(again[0].ItemIDs, []string{"m3"}) {
+			t.Fatalf("replay = %+v, %v", again, err)
+		}
+		pending, err := db.PendingEvents(ctx, sub.ID)
+		if err != nil || len(pending) != 2 || pending[0].IdempotencyKey != old || pending[1].IdempotencyKey == old {
+			t.Fatalf("pending = %+v, %v", pending, err)
 		}
 	})
 }
@@ -284,7 +314,7 @@ func TestIdentitiesHaveSeparateLedgers(t *testing.T) {
 			s := storetest.Subscription(t, db, identity, "billing", identity+"@example.com", "L", "t")
 			subs[identity] = s
 			events, err := db.Record(ctx, s, []store.Change{{Item: "m1", Object: "t1"}}, identity, time.Now(), store.StatusPending)
-			if err != nil || len(events) != 1 || events[0].Identity != identity || events[0].IdempotencyKey != "gna:"+identity+":gmail:billing:t1:m1" {
+			if err != nil || len(events) != 1 || events[0].Identity != identity || events[0].IdempotencyKey != fmt.Sprintf("gna:%s:gmail:billing:%d:t1:m1", identity, s.ID) {
 				t.Fatalf("events = %+v, %v", events, err)
 			}
 			if again, err := db.Record(ctx, s, []store.Change{{Item: "m1", Object: "t1"}}, identity, time.Now(), store.StatusPending); err != nil || len(again) != 0 {

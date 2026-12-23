@@ -339,9 +339,10 @@ func (s *Store) plan(ctx context.Context, db querier, sub subscription.Subscript
 }
 
 // The key comes from the work item (object) and its newest item, never from content,
-// so a replay of the same range of changes gives the same key.
+// so a replay of the same range of changes gives the same key. The id keeps a reused
+// slug apart from the archived subscription that had it.
 func idempotencyKey(sub subscription.Subscription, object, newest string) string {
-	return fmt.Sprintf("gna:%s:%s:%s:%s:%s", sub.Identity, sub.Source, sub.Slug, object, newest)
+	return fmt.Sprintf("gna:%s:%s:%s:%d:%s:%s", sub.Identity, sub.Source, sub.Slug, sub.ID, object, newest)
 }
 
 func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event, error) {

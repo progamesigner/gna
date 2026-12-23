@@ -266,6 +266,41 @@ func TestReplayedHistoryRangeReportsNothing(t *testing.T) {
 	})
 }
 
+// setStatus changes the subscription the way `gna subscription disable` does from another process.
+func (e *env) setStatus(status string) {
+	e.t.Helper()
+	r, err := e.db.SubscriptionBySlug(e.ctx, e.sub.Identity, e.sub.Slug)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	r.Status = status
+	if _, err := e.db.UpdateSubscription(e.ctx, r); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// Archiving frees the slug: mail the archived subscription reported must not block its successor.
+func TestReusedSlugKeepsDetecting(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		old := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		e.tick(events(1))
+
+		e.setStatus(subscription.StatusArchived)
+		e.sub = storetest.Subscription(t, e.db, "personal", "billing", "me@example.com", label, "gmail-billing")
+		e.tick(baseline)
+		// The old message gets the label again, e.g. unsnoozed or moved back to the inbox.
+		e.gmail.AddLabel(old, label)
+		fresh := e.gmail.Add("thread-b", []string{label}, time.Time{})
+		e.tick(events(2))
+		if got := e.messageIDs(); !slices.Equal(got, []string{old, fresh}) {
+			t.Fatalf("reported %v", got)
+		}
+		e.tick(events(0))
+	})
+}
+
 func TestAllHistoryPagesAreFollowed(t *testing.T) {
 	each(t, func(e *env) {
 		t := e.t

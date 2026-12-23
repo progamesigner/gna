@@ -2,6 +2,7 @@ package detector_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -93,7 +94,7 @@ func TestHuginnSinkDeliversOnceWithIdempotencyKey(t *testing.T) {
 			t.Fatalf("requests = %+v", r)
 		}
 		if r[0].path != "POST /v1/triggers/gmail-billing" || r[0].auth != "Bearer trigger-token" ||
-			r[0].key != "gna:personal:gmail:billing:thread-a:"+id {
+			r[0].key != fmt.Sprintf("gna:personal:gmail:billing:%d:thread-a:%s", e.sub.ID, id) {
 			t.Fatalf("request = %+v", r[0])
 		}
 		c := r[0].body.Context

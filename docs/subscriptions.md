@@ -151,10 +151,9 @@ A disabled subscription has no cursor, so mail labelled while it was disabled
 is not reported after you enable it.
 
 An archived subscription cannot be changed or brought back. It disappears from
-`list` unless you pass `--all`. Its slug is free again, but pick a new one all
-the same: in this version a subscription that reuses the slug shares event
-keys with the archived one and stops if a message the old one reported turns
-up again.
+`list` unless you pass `--all`. Its slug is free again. A new subscription that
+takes the slug starts with a baseline of its own, and what the archived one
+reported does not hold it back.
 
 Pending events are sent only while their subscription runs. They wait while it
 is disabled or paused, and are never sent once it is archived.
