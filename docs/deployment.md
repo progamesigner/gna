@@ -85,19 +85,44 @@ full version.
 The image contains only the binary, at `/gna`, and runs as user 65532. Its
 default database is the SQLite file `/data/gna.db`.
 
-The `/data` volume that the image declares belongs to root, so with nothing
-mounted there Gná fails with `unable to open database file`. Mount something
-that user 65532 can write. For a first look, memory is enough:
+Mount a named volume at `/data` to keep the database:
 
 ```sh
 export GNA_SECRET_KEY="$(docker run --rm ghcr.io/progamesigner/gna:latest key generate)"
-docker run --rm --tmpfs /data:uid=65532,gid=65532 -e GNA_SECRET_KEY \
+docker run --rm -v gna:/data -e GNA_SECRET_KEY \
   ghcr.io/progamesigner/gna:latest status
 ```
 
-That database is gone when the container exits. To keep one, mount a
-directory owned by user 65532 at `/data`, or set `GNA_DATABASE_URL` to a
-PostgreSQL address.
+Keep the key: every later command on that volume needs the same one. Without
+`-v`, Docker makes an unnamed volume for each container, and `--rm` deletes it
+when the container exits.
+
+With a read-only root filesystem, only `/data` has to be writable. For a first
+look, memory is enough, and that database is gone when the container exits:
+
+```sh
+docker run --rm --read-only --tmpfs /data:uid=65532,gid=65532 \
+  -e GNA_SECRET_KEY ghcr.io/progamesigner/gna:latest status
+```
+
+A directory of the host that you mount at `/data` has to be writable by user
+65532. The image cannot change its owner.
+
+### Volumes from version 0.1.1 and earlier
+
+In the images of version 0.1.1 and earlier, `/data` belonged to root, so Gná
+failed with `unable to open database file`. A named volume that is still empty
+after that needs no repair: Docker gives it the right owner when a newer image
+first mounts it.
+
+A volume that already holds files keeps its owner, for example when you ran
+version 0.1.1 or earlier with `--user 0`. A newer image fails on it with
+`attempt to write a readonly database`. Stop every container that uses the
+volume, back it up, and give its files to user 65532:
+
+```sh
+docker run --rm -v gna:/data busybox chown -R 65532:65532 /data
+```
 
 ## Kubernetes
 
