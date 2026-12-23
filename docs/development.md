@@ -17,7 +17,8 @@ CI also builds `./cmd/gna` with `CGO_ENABLED=0` for Linux, macOS and Windows
 on amd64 and arm64, so a dependency that needs cgo breaks the build. After
 building the image, it checks that `gna version` matches the `VERSION` file
 and that `connector list`, `subscription list` and `status` run in the
-container against an empty database.
+container on the image's default storage, on a new named volume, and on a
+tmpfs with a read-only root filesystem.
 
 ## Tests
 
