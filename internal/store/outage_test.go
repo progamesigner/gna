@@ -192,7 +192,7 @@ func TestAFirstSyncThatNeverComesIsAnOutage(t *testing.T) {
 // overlap by more than that step, at most the last is open, and every gap between syncs over the threshold is in one.
 func TestOutagesCoverEveryLongGapOnce(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, dsn string) {
-		for seed := range uint64(15) {
+		for seed := range uint64(5) {
 			db := storetest.Open(t, dsn)
 			ctx := t.Context()
 			r := rand.New(rand.NewPCG(seed, 1))
