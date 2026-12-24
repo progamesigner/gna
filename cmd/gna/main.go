@@ -58,6 +58,9 @@ const usage = `Usage: gna <command>
   status                                  subscriptions with cursors and event counts, sinks, connectors
   events [--identity NAME] [--subscription SLUG] [--status shadow|pending|delivered] [--limit N]
   notices [--identity NAME] [--limit N]
+  health [--identity NAME] [--from TIME] [--to TIME]
+                                          when polling worked and when it did not, for the last
+                                          7 days or from TIME (2026-12-24 in UTC, or RFC 3339)
   sink set huginn --identity NAME --trigger NAME --url URL
                                           send that identity's events for that trigger to Huginn;
                                           reads the trigger token from stdin
@@ -107,6 +110,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return app.events(ctx, args[1:], out)
 	case "notices":
 		return app.notices(ctx, args[1:], out)
+	case "health":
+		return app.health(ctx, args[1:], out)
 	}
 	rest := args[min(len(args), 2):]
 	switch cmd {
@@ -161,6 +166,7 @@ func open(ctx context.Context) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.OutageAfter = max(store.DefaultOutageAfter, 2*cfg.PollInterval)
 	hc := &http.Client{Timeout: 60 * time.Second}
 	return &app{cfg: cfg, db: db, google: &connector.Google{Store: db, HTTP: hc}, log: log,
 		gmailURL: "https://gmail.googleapis.com"}, nil
@@ -204,6 +210,7 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 			}
 			return a.google.Check(ctx, sub.Identity, sub.Account, s.Scopes())
 		},
+		Cause:   outageCause,
 		Store:   a.db,
 		Tick:    d.Tick,
 		Poll:    a.cfg.PollInterval,
@@ -211,6 +218,18 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 		Log:     a.log,
 	}
 	return m, d
+}
+
+// outageCause tells the failures a person fixes differently apart.
+func outageCause(err error) string {
+	var he *gmail.HTTPError
+	switch {
+	case errors.Is(err, connector.ErrRevoked), oauth.IsRevoked(err), errors.As(err, &he) && he.Status == http.StatusUnauthorized:
+		return store.CauseAccessRevoked
+	case errors.Is(err, gmail.ErrHistoryExpired):
+		return store.CauseCursorExpired
+	}
+	return ""
 }
 
 func serve(ctx context.Context) error {

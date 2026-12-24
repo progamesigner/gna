@@ -25,6 +25,9 @@ type message struct {
 	id, thread string
 	labels     []string
 	date       int64
+	headers    [][2]string
+	// status, when set, is what messages.get answers instead of the message.
+	status int
 }
 
 type record struct {
@@ -113,6 +116,20 @@ func (s *Server) Add(thread string, labels []string, date time.Time) string {
 	return id
 }
 
+// SetHeaders gives a message its headers, as name and value pairs in order.
+func (s *Server) SetHeaders(id string, headers ...[2]string) {
+	s.mu.Lock()
+	s.messages[id].headers = headers
+	s.mu.Unlock()
+}
+
+// FailMessage makes every messages.get of one message answer status, until status is 0.
+func (s *Server) FailMessage(id string, status int) {
+	s.mu.Lock()
+	s.messages[id].status = status
+	s.mu.Unlock()
+}
+
 func (s *Server) AddLabel(id, label string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -194,8 +211,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case path == prefix+"/messages":
 		s.listMessages(w, q.Get("labelIds"), q.Get("pageToken"))
 	case len(path) > len(prefix+"/messages/"):
-		if m, ok := s.messages[path[len(prefix+"/messages/"):]]; ok {
-			reply(w, 200, render(m))
+		if m, ok := s.messages[path[len(prefix+"/messages/"):]]; ok && m.status != 0 {
+			reply(w, m.status, map[string]any{"error": map[string]any{"code": m.status}})
+		} else if ok {
+			body := render(m)
+			var headers []any
+			for _, h := range m.headers {
+				if slices.ContainsFunc(q["metadataHeaders"], func(name string) bool { return strings.EqualFold(name, h[0]) }) {
+					headers = append(headers, map[string]any{"name": h[0], "value": h[1]})
+				}
+			}
+			body["payload"] = map[string]any{"headers": headers}
+			reply(w, 200, body)
 		} else {
 			reply(w, 404, map[string]any{"error": map[string]any{"code": 404}})
 		}

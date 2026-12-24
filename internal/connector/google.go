@@ -293,6 +293,9 @@ func (g *Google) forget(account string) {
 	g.mu.Unlock()
 }
 
+// ErrRevoked means the provider refused the account's token; a person must authorize again.
+var ErrRevoked = errors.New("revoked")
+
 // Check says why a source needing scopes cannot read account now, or nil. It returns
 // store.ErrUnreadable when the database does not say.
 func (g *Google) Check(ctx context.Context, identity, account string, scopes []string) error {
@@ -307,6 +310,9 @@ func (g *Google) Check(ctx context.Context, identity, account string, scopes []s
 		return fmt.Errorf("subscription identity %s cannot read connector %s owned by identity %s", identity, c.Ref(), c.Identity)
 	}
 	if c.Status != store.ConnectorActive {
+		if c.Status == store.ConnectorRevoked {
+			return fmt.Errorf("connector %s is %w", c.Ref(), ErrRevoked)
+		}
 		return fmt.Errorf("connector %s is %s", c.Ref(), c.Status)
 	}
 	for _, s := range scopes {

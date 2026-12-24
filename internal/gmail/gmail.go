@@ -29,6 +29,10 @@ type HTTPError struct {
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("gmail: HTTP %d %s", e.Status, e.Reason) }
 
+func (e *HTTPError) rateLimited() bool {
+	return e.Reason == "rateLimitExceeded" || e.Reason == "userRateLimitExceeded"
+}
+
 type Client struct {
 	BaseURL    string
 	HTTP       *http.Client
@@ -73,7 +77,8 @@ func request[T any](ctx context.Context, c *Client, do func(*api.Service) (T, er
 			if len(ge.Errors) > 0 {
 				reason = ge.Errors[0].Reason
 			}
-			err = &HTTPError{Status: ge.Code, Reason: reason}
+			he := &HTTPError{Status: ge.Code, Reason: reason}
+			err = he
 			switch ge.Code {
 			case 404:
 				return zero, ErrNotFound
@@ -86,7 +91,7 @@ func request[T any](ctx context.Context, c *Client, do func(*api.Service) (T, er
 				attempt--
 				continue
 			case 403:
-				if reason != "rateLimitExceeded" && reason != "userRateLimitExceeded" {
+				if !he.rateLimited() {
 					return zero, err
 				}
 			case 408, 429, 500, 502, 503, 504:
@@ -159,7 +164,8 @@ func (c *Client) Messages(ctx context.Context, label, page string) ([]*api.Messa
 
 func (c *Client) Message(ctx context.Context, id string) (*api.Message, error) {
 	return request(ctx, c, func(s *api.Service) (*api.Message, error) {
-		return s.Users.Messages.Get("me", id).Format("metadata").Fields("id,threadId,labelIds,internalDate").Context(ctx).Do()
+		return s.Users.Messages.Get("me", id).Format("metadata").MetadataHeaders(detailHeaders...).
+			Fields("id,threadId,labelIds,internalDate,payload/headers").Context(ctx).Do()
 	})
 }
 

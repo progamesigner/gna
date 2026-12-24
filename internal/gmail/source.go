@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"time"
 
@@ -45,7 +46,11 @@ func (s *Source) Observe(ctx context.Context, sub subscription.Subscription, cur
 	}
 	records, version, err := c.History(ctx, cursor.Position, sub.Filter)
 	if errors.Is(err, ErrHistoryExpired) {
-		return s.resync(ctx, c, sub, cursor)
+		res, err := s.resync(ctx, c, sub, cursor)
+		if err != nil {
+			err = fmt.Errorf("%w; resync: %w", ErrHistoryExpired, err)
+		}
+		return res, err
 	}
 	if err != nil {
 		return source.Result{}, err
@@ -53,7 +58,61 @@ func (s *Source) Observe(ctx context.Context, sub subscription.Subscription, cur
 	if version == "" {
 		version = cursor.Position
 	}
-	return source.Result{Version: version, Changes: changes(records, sub.Filter)}, nil
+	found, err := s.describe(ctx, c, sub, cursor, changes(records, sub.Filter))
+	return source.Result{Version: version, Changes: found}, err
+}
+
+// After this many messages that Gmail failed to answer for, a late poll stops asking.
+const maxUnanswered = 3
+
+// describe adds the details of the messages not reported yet. A message Gmail refuses is
+// reported without them. When Gmail fails to answer, the poll fails and is tried again,
+// but only until it is overdue: then the message is reported without its details.
+func (s *Source) describe(ctx context.Context, c *Client, sub subscription.Subscription, cursor *store.Cursor, found []store.Change) ([]store.Change, error) {
+	seen := map[string]bool{}
+	unanswered := 0
+	for i := range found {
+		id := found[i].Item
+		if seen[id] {
+			continue // only an item's first change counts
+		}
+		seen[id] = true
+		reported, err := s.Store.Reported(ctx, sub.ID, id)
+		if err != nil {
+			return nil, err
+		}
+		if reported || unanswered >= maxUnanswered {
+			continue
+		}
+		m, err := c.Message(ctx, id)
+		switch {
+		case err == nil:
+			found[i].Details = details(m)
+		case refused(err):
+		case ctx.Err() == nil && transient(err) && s.Store.Overdue(cursor.SyncedAt, time.Now()):
+			unanswered++
+		default:
+			return nil, err
+		}
+	}
+	return found, nil
+}
+
+// transient says whether Gmail may answer the same request later.
+func transient(err error) bool {
+	var he *HTTPError
+	var transport *url.Error
+	if errors.As(err, &he) {
+		return he.Status == 403 && he.rateLimited() || he.Status == 408 || he.Status == 429 || he.Status >= 500
+	}
+	return errors.As(err, &transport)
+}
+
+// refused says whether Gmail will never answer for this message, though the access is good.
+func refused(err error) bool {
+	var he *HTTPError
+	return errors.Is(err, ErrNotFound) ||
+		errors.As(err, &he) && he.Status >= 400 && he.Status != 401 && he.Status != 403 && !transient(err)
 }
 
 func changes(records []*api.History, label string) []store.Change {
@@ -111,7 +170,7 @@ scan:
 				complete = true
 				break scan
 			}
-			found = append(found, store.Change{Item: m.Id, Object: meta.ThreadId})
+			found = append(found, store.Change{Item: m.Id, Object: meta.ThreadId, Details: details(meta)})
 		}
 		if next == "" {
 			complete = true
@@ -119,11 +178,13 @@ scan:
 		}
 		token = next
 	}
+	loss := store.Loss{Cause: store.CauseCursorExpired, Recovered: store.RecoveredNewMail}
 	if !complete {
+		loss.Recovered = store.RecoveredNone
 		notices = append(notices, store.Notice{Kind: store.NoticeCursorExpired, SubscriptionID: sub.ID,
 			Detail: fmt.Sprintf("resync stopped after %d pages; older mail may be missing", s.MaxResyncPages)})
 	}
 	// Pages arrive newest first; report oldest first, as history does.
 	slices.Reverse(found)
-	return source.Result{Version: version, Changes: found, Notices: notices}, nil
+	return source.Result{Version: version, Changes: found, Notices: notices, Losses: []store.Loss{loss}}, nil
 }

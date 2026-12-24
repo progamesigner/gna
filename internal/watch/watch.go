@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"runtime/debug"
+	"sync/atomic"
 	"time"
 
 	"github.com/progamesigner/gna/internal/detector"
@@ -50,6 +51,8 @@ type Worker struct {
 	now    chan chan result
 	cancel context.CancelFunc
 	done   chan struct{}
+	// failure is why the last tick failed, or nil.
+	failure atomic.Pointer[error]
 }
 
 // StartWorker starts the worker's goroutine; Stop ends it.
@@ -83,6 +86,14 @@ func (w *Worker) TickNow(ctx context.Context) (detector.Outcome, error) {
 	}
 	r := <-reply
 	return r.out, r.err
+}
+
+// Failure returns why the last tick failed, or nil.
+func (w *Worker) Failure() error {
+	if err := w.failure.Load(); err != nil {
+		return *err
+	}
+	return nil
 }
 
 func (w *Worker) Stop() {
@@ -123,6 +134,11 @@ func (w *Worker) loop(ctx context.Context) {
 		case reply = <-w.now:
 		}
 		r := w.run(ctx)
+		if r.err == nil {
+			w.failure.Store(nil)
+		} else if ctx.Err() == nil {
+			w.failure.Store(&r.err)
+		}
 		if reply != nil {
 			reply <- r
 		}

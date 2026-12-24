@@ -8,11 +8,13 @@ An agent acts on every event, and nobody reads them first. A message reported tw
 
 Nothing leaves Gná unless a person set a sink for exactly that identity and trigger. People watch Shadow mode to decide whether to trust it, so sending without a sink, or sending old Shadow events later, breaks what they were told.
 
-People give Gná access to a mailbox because it asks for so little: the `gmail.metadata` scope, and of that only ids, labels and dates. Ask the person you work for before a change needs more.
+People give Gná access to a mailbox because it asks for so little: the `gmail.metadata` scope, and of that only ids, labels, dates, the sender, the subject and the headers that mark automatic replies. Ask the person you work for before a change needs more.
 
 One database holds several identities, so check every way your change could show one identity's accounts or events to another. Tokens are encrypted before they reach the database, and no command, log line or error message shows one.
 
-People run `status`, `subscription check` and `poll --once --dry-run` at any time because these move no cursor and send nothing. They learn that something stopped from `gna notices`, so a new way to fail needs a notice.
+Anyone who sends mail chooses its sender and subject. Keep both out of logs, prompts and error messages, and never use them to identify, deduplicate or authorize anything.
+
+People run `status`, `health`, `subscription check` and `poll --once --dry-run` at any time because these move no cursor and send nothing. They learn that something stopped from `gna notices`, so a new way to fail needs a notice.
 
 ## How to know a change is right
 

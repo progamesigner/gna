@@ -37,6 +37,9 @@ type Store struct {
 	postgres bool
 	box      *secret.Box
 	log      *slog.Logger
+	// OutageAfter is how long a subscription may go without a successful poll before that
+	// is an outage; 0 means DefaultOutageAfter.
+	OutageAfter time.Duration
 }
 
 // Open connects to dsn and brings its schema up to date. A dsn starting with postgres:// or
@@ -116,6 +119,14 @@ func (s *Store) ts(t time.Time) any {
 	return t.UTC().Format(sqliteTime)
 }
 
+// nullTS is ts, with NULL for the zero time.
+func (s *Store) nullTS(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return s.ts(t)
+}
+
 // stamp scans a timestamptz column from either database; a NULL leaves it zero.
 type stamp struct{ time.Time }
 
@@ -179,9 +190,13 @@ func (c *Cursor) Matches(sub subscription.Subscription) bool {
 
 // Cursor returns the subscription's cursor, or nil before its baseline.
 func (s *Store) Cursor(ctx context.Context, subscriptionID int64) (*Cursor, error) {
+	return s.cursor(ctx, s.db, subscriptionID)
+}
+
+func (s *Store) cursor(ctx context.Context, db querier, subscriptionID int64) (*Cursor, error) {
 	c := Cursor{SubscriptionID: subscriptionID}
 	var synced stamp
-	err := s.db.QueryRowContext(ctx,
+	err := db.QueryRowContext(ctx,
 		s.q(`SELECT spec_hash, position, synced_at FROM subscription_cursor WHERE subscription_id = ?`), subscriptionID,
 	).Scan(&c.SpecHash, &c.Position, &synced)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -192,15 +207,19 @@ func (s *Store) Cursor(ctx context.Context, subscriptionID int64) (*Cursor, erro
 }
 
 // putCursor returns ErrConflict when sub is no longer active or changed since it was read,
-// so a worker that has not been reloaded yet cannot bring a cleared cursor back.
-func (s *Store) putCursor(ctx context.Context, db querier, sub subscription.Subscription, position string, at time.Time) error {
-	lock := ""
-	if s.postgres {
-		lock = " FOR SHARE" // SQLite already holds the write lock
+// so a worker that has not been reloaded yet cannot bring a cleared cursor back. It also
+// ends the outage this sync ends; losses are what kept the old cursor from catching up.
+func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subscription, position string, at time.Time, losses []Loss) error {
+	if err := s.lockSubscription(ctx, tx, sub.ID); err != nil {
+		return err
 	}
-	n, err := s.exec(ctx, db, `
+	prev, err := s.cursor(ctx, tx, sub.ID)
+	if err != nil {
+		return err
+	}
+	n, err := s.exec(ctx, tx, `
 		INSERT INTO subscription_cursor (subscription_id, spec_hash, position, synced_at, created_at, updated_at)
-		SELECT id, ?, ?, ?, ?, ? FROM subscription WHERE id = ? AND version = ? AND status = 'active'`+lock+`
+		SELECT id, ?, ?, ?, ?, ? FROM subscription WHERE id = ? AND version = ? AND status = 'active'
 		ON CONFLICT (subscription_id) DO UPDATE SET
 			spec_hash = excluded.spec_hash, position = excluded.position,
 			synced_at = excluded.synced_at, updated_at = excluded.updated_at`,
@@ -208,11 +227,22 @@ func (s *Store) putCursor(ctx context.Context, db querier, sub subscription.Subs
 	if err == nil && n == 0 {
 		err = ErrConflict
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return s.endOutage(ctx, tx, sub, prev, at, losses)
 }
 
 func (s *Store) PutCursor(ctx context.Context, sub subscription.Subscription, position string, at time.Time) error {
-	return s.putCursor(ctx, s.db, sub, position, at)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.putCursor(ctx, tx, sub, position, at, nil); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) reported(ctx context.Context, db querier, subscriptionID int64, itemID string) (bool, error) {
@@ -233,7 +263,25 @@ func (s *Store) Reported(ctx context.Context, subscriptionID int64, itemID strin
 type Change struct {
 	Item   string
 	Object string
+	Details
 }
+
+// Details describe one item. Sender and Subject are untrusted text, for reading only:
+// never use them to identify, deduplicate or authorize anything, and never log them.
+type Details struct {
+	Sender  string
+	Subject string
+	// AutoReply says whether the item is an automatic reply; empty means unknown.
+	AutoReply string
+	// ReceivedAt is when the source got the item; zero means unknown.
+	ReceivedAt time.Time
+}
+
+const (
+	AutoReplyYes     = "yes"
+	AutoReplyNo      = "no"
+	AutoReplyUnknown = "unknown"
+)
 
 // Event is what Gná reports: new items in one object, at one source position.
 type Event struct {
@@ -253,6 +301,9 @@ type Event struct {
 	Attempts       int
 	LastError      string
 	CreatedAt      time.Time
+	// Details are those of the newest item that is not an automatic reply, or of the
+	// newest when all are, so an automatic reply never hides a person's.
+	Details
 }
 
 const (
@@ -263,7 +314,8 @@ const (
 
 // Record stores the unreported changes as events, one per object, and advances the
 // cursor in the same transaction. A replayed range of changes yields no second event.
-func (s *Store) Record(ctx context.Context, sub subscription.Subscription, changes []Change, position string, at time.Time, status string) ([]Event, error) {
+// Losses say what kept the old cursor from catching up, if anything did.
+func (s *Store) Record(ctx context.Context, sub subscription.Subscription, changes []Change, position string, at time.Time, status string, losses ...Loss) ([]Event, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -280,9 +332,10 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 		raw, _ := json.Marshal(ids)
 		if err := tx.QueryRowContext(ctx, s.q(`
 			INSERT INTO event (subscription_id, trigger_name, account, object_id, item_ids, position,
-				idempotency_key, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`),
+				idempotency_key, status, sender, subject, auto_reply, received_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`),
 			e.SubscriptionID, e.Trigger, e.Account, e.ObjectID, string(raw), e.Position,
-			e.IdempotencyKey, e.Status, s.ts(at), s.ts(at),
+			e.IdempotencyKey, e.Status, e.Sender, e.Subject, e.AutoReply, s.nullTS(e.ReceivedAt), s.ts(at), s.ts(at),
 		).Scan(&e.ID); err != nil {
 			return nil, err
 		}
@@ -294,7 +347,7 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 			}
 		}
 	}
-	if err := s.putCursor(ctx, tx, sub, position, at); err != nil {
+	if err := s.putCursor(ctx, tx, sub, position, at, losses); err != nil {
 		return nil, err
 	}
 	return events, tx.Commit()
@@ -310,6 +363,7 @@ func (s *Store) Preview(ctx context.Context, sub subscription.Subscription, chan
 func (s *Store) plan(ctx context.Context, db querier, sub subscription.Subscription, changes []Change, position string, at time.Time, status string) ([]Event, error) {
 	var objects []string
 	byObject := map[string][]string{}
+	details := map[string]Details{}
 	seen := map[string]bool{}
 	for _, c := range changes {
 		if seen[c.Item] {
@@ -325,6 +379,12 @@ func (s *Store) plan(ctx context.Context, db querier, sub subscription.Subscript
 		}
 		if _, ok := byObject[c.Object]; !ok {
 			objects = append(objects, c.Object)
+		}
+		if c.AutoReply == "" {
+			c.AutoReply = AutoReplyUnknown
+		}
+		if c.AutoReply != AutoReplyYes || byObject[c.Object] == nil || details[c.Object].AutoReply == AutoReplyYes {
+			details[c.Object] = c.Details
 		}
 		byObject[c.Object] = append(byObject[c.Object], c.Item)
 	}
@@ -344,6 +404,7 @@ func (s *Store) plan(ctx context.Context, db querier, sub subscription.Subscript
 			IdempotencyKey: idempotencyKey(sub, object, ids[len(ids)-1]),
 			Status:         status,
 			CreatedAt:      at,
+			Details:        details[object],
 		})
 	}
 	return events, nil
@@ -359,7 +420,8 @@ func idempotencyKey(sub subscription.Subscription, object, newest string) string
 func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx, s.q(`
 		SELECT e.id, e.subscription_id, s.identity, s.slug, s.source, e.account, e.trigger_name, e.object_id,
-			e.item_ids, e.position, e.idempotency_key, e.status, e.attempts, e.last_error, e.created_at
+			e.item_ids, e.position, e.idempotency_key, e.status, e.attempts, e.last_error, e.created_at,
+			e.sender, e.subject, e.auto_reply, e.received_at
 		FROM event e JOIN subscription s ON s.id = e.subscription_id WHERE `+where), args...)
 	if err != nil {
 		return nil, err
@@ -369,15 +431,16 @@ func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event,
 	for rows.Next() {
 		var e Event
 		var items jsonText
-		var created stamp
+		var created, received stamp
 		if err := rows.Scan(&e.ID, &e.SubscriptionID, &e.Identity, &e.Subscription, &e.Source, &e.Account, &e.Trigger,
-			&e.ObjectID, &items, &e.Position, &e.IdempotencyKey, &e.Status, &e.Attempts, &e.LastError, &created); err != nil {
+			&e.ObjectID, &items, &e.Position, &e.IdempotencyKey, &e.Status, &e.Attempts, &e.LastError, &created,
+			&e.Sender, &e.Subject, &e.AutoReply, &received); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(items, &e.ItemIDs); err != nil {
 			return nil, err
 		}
-		e.CreatedAt = created.Time
+		e.CreatedAt, e.ReceivedAt = created.Time, received.Time
 		out = append(out, e)
 	}
 	return out, rows.Err()

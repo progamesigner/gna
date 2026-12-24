@@ -31,8 +31,10 @@ type SubscriptionRecord struct {
 	// Version is the optimistic lock: an update must name the version it read.
 	Version    int
 	ArchivedAt time.Time
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	// TrackedSince is the first sync whose outages are on record; zero before one.
+	TrackedSince time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 const (
@@ -90,7 +92,7 @@ func (s *Store) CreateSubscription(ctx context.Context, r SubscriptionRecord) (S
 }
 
 const subscriptionColumns = `s.id, s.identity, s.slug, s.connector_id, c.kind, c.account, s.source, s.spec, s.spec_version,
-	s.route_config, s.status, s.managed_by, COALESCE(s.source_ref, ''), s.version, s.archived_at, s.created_at, s.updated_at`
+	s.route_config, s.status, s.managed_by, COALESCE(s.source_ref, ''), s.version, s.archived_at, s.created_at, s.updated_at, s.tracked_since`
 
 func (s *Store) subscriptions(ctx context.Context, where string, args ...any) ([]SubscriptionRecord, error) {
 	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+subscriptionColumns+`
@@ -104,14 +106,14 @@ func (s *Store) subscriptions(ctx context.Context, where string, args ...any) ([
 		var r SubscriptionRecord
 		var kind string
 		var spec, route jsonText
-		var archived, created, updated stamp
+		var archived, created, updated, tracked stamp
 		if err := rows.Scan(&r.ID, &r.Identity, &r.Slug, &r.ConnectorID, &kind, &r.Account, &r.Source, &spec, &r.SpecVersion,
-			&route, &r.Status, &r.ManagedBy, &r.SourceRef, &r.Version, &archived, &created, &updated); err != nil {
+			&route, &r.Status, &r.ManagedBy, &r.SourceRef, &r.Version, &archived, &created, &updated, &tracked); err != nil {
 			return nil, err
 		}
 		r.ConnectorRef = ConnectorRef(kind, r.Account)
 		r.Spec, r.RouteConfig = json.RawMessage(spec), json.RawMessage(route)
-		r.ArchivedAt, r.CreatedAt, r.UpdatedAt = archived.Time, created.Time, updated.Time
+		r.ArchivedAt, r.CreatedAt, r.UpdatedAt, r.TrackedSince = archived.Time, created.Time, updated.Time, tracked.Time
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -187,6 +189,11 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 	if r.Status == subscription.StatusArchived {
 		if _, err := s.exec(ctx, tx, `UPDATE event SET status = ?, last_error = ?, updated_at = ? WHERE subscription_id = ? AND status = ?`,
 			StatusShadow, "cancelled: the subscription was archived", s.ts(now), r.ID, StatusPending); err != nil {
+			return SubscriptionRecord{}, err
+		}
+	}
+	if r.Status != subscription.StatusActive {
+		if err := s.stopWatching(ctx, tx, r.ID, r.Status, now); err != nil {
 			return SubscriptionRecord{}, err
 		}
 	}

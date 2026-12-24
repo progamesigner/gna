@@ -18,6 +18,8 @@ type Result struct {
 	Changes []store.Change
 	// Notices are what a person should hear about, once the cursor has moved to Version.
 	Notices []store.Notice
+	// Losses are why the cursor could not catch up on every change.
+	Losses []store.Loss
 }
 
 type Source interface {

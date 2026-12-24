@@ -43,6 +43,8 @@ test that compares the two schemas. CI sets it, with PostgreSQL 18.
 |---|---|
 | What is reported, once, across restarts, replays and resyncs | `internal/detector/acceptance_test.go` |
 | Shadow mode, delivery, retries and which sink an event goes to | `internal/detector/huginn_test.go` |
+| Outages: when one starts and ends, and its causes | `internal/store/outage_test.go`, `cmd/gna/health_test.go` |
+| Sender, subject, automatic replies and odd headers | `internal/gmail/headers_test.go`, `internal/detector/details_test.go` |
 | Accounts and identities kept apart | `internal/detector/accounts_test.go`, `internal/store/store_test.go` |
 | Retries against Gmail and backoff after failed polls | `internal/detector/retry_test.go` |
 | Starting, stopping and pausing subscriptions | `internal/watch/manager_test.go` |
@@ -58,6 +60,10 @@ test that compares the two schemas. CI sets it, with PostgreSQL 18.
 A tick sends the pending events, asks the subscription's `source.Source` what
 changed since the cursor, has `store.Record` write the new events and the new
 cursor in one transaction, and sends pending events again.
+
+That transaction also ends the subscription's open outage, or records the gap
+since the last poll. Outages are opened by `watch.Manager`, which asks
+`store.Stall` about every active subscription at each reload.
 
 A new kind of source implements `source.Source`. Gmail's is in
 `internal/gmail`.

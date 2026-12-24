@@ -60,7 +60,7 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	if res.Baseline {
 		return Outcome{Baseline: true}, d.Store.PutCursor(ctx, sub, res.Version, time.Now())
 	}
-	events, err := d.Store.Record(ctx, sub, res.Changes, res.Version, time.Now(), status(sink))
+	events, err := d.Store.Record(ctx, sub, res.Changes, res.Version, time.Now(), status(sink), res.Losses...)
 	if err != nil {
 		return Outcome{}, err
 	}

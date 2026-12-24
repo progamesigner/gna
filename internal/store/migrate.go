@@ -20,6 +20,7 @@ type migration struct {
 
 var migrations = []migration{
 	{1, sqlFile("0001_baseline.sql")},
+	{2, sqlFile("0002_sync_health.sql")},
 }
 
 // SchemaVersion is the newest schema this build knows.

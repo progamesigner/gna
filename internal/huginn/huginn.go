@@ -62,9 +62,20 @@ type Context struct {
 	ObjectID     string   `json:"object_id"`
 	ItemIDs      []string `json:"item_ids"`
 	Version      string   `json:"version"`
+	// Sender and Subject are untrusted text from the mail; the prompt never repeats them.
+	Sender    string `json:"sender"`
+	Subject   string `json:"subject"`
+	AutoReply string `json:"auto_reply"`
+	// ReceivedAt is null when unknown.
+	ReceivedAt *time.Time `json:"received_at"`
 }
 
 func PayloadFor(e store.Event) Payload {
+	var received *time.Time
+	if !e.ReceivedAt.IsZero() {
+		at := e.ReceivedAt.UTC()
+		received = &at
+	}
 	return Payload{
 		Prompt: fmt.Sprintf("%s: %d new item(s) in %s for %s (subscription %s).",
 			e.Source, len(e.ItemIDs), e.ObjectID, e.Account, e.Subscription),
@@ -77,6 +88,10 @@ func PayloadFor(e store.Event) Payload {
 			ObjectID:     e.ObjectID,
 			ItemIDs:      e.ItemIDs,
 			Version:      e.Position,
+			Sender:       e.Sender,
+			Subject:      e.Subject,
+			AutoReply:    e.AutoReply,
+			ReceivedAt:   received,
 		},
 	}
 }

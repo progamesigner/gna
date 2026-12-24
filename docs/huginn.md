@@ -59,13 +59,27 @@ Idempotency-Key: gna:personal:gmail:billing:<subscription id>:<thread id>:<newes
     "account": "me@example.com",
     "object_id": "<thread id>",
     "item_ids": ["<message id>"],
-    "version": "<Gmail history position>"
+    "version": "<Gmail history position>",
+    "sender": "Ann <ann@example.com>",
+    "subject": "Your invoice",
+    "auto_reply": "no",
+    "received_at": "2026-12-24T08:00:00Z"
   }
 }
 ```
 
-The request has no sender, subject or body, because Gná never reads them. An
-agent that needs them has to fetch the message with access of its own.
+The last four fields of `context` are new in version 0.2.0. They describe
+[one message of the event](subscriptions.md#sender-subject-and-automatic-replies).
+`auto_reply` is `yes`, `no` or `unknown`, and `received_at` is `null` when it is
+unknown.
+
+`sender` and `subject` are text from whoever sent the mail. Treat them as
+untrusted: they can be forged, and they can hold instructions aimed at an
+agent. Gná does not repeat them in `prompt`, but a receiver that adds
+`context` to its prompt passes them on.
+
+The request has no body, because Gná never reads it. An agent that needs it
+has to fetch the message with access of its own.
 
 ## Delivery and retries
 

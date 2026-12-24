@@ -25,7 +25,9 @@ type Manager struct {
 	FilterKeys map[string]string
 	// Check says why sub cannot run now, or nil when it can. store.ErrUnreadable means it
 	// cannot tell, so nothing stops or starts.
-	Check   func(context.Context, subscription.Subscription) error
+	Check func(context.Context, subscription.Subscription) error
+	// Cause names the outage cause behind an error, or "" for none in particular.
+	Cause   func(error) string
 	Store   *store.Store
 	Tick    TickFunc
 	Poll    time.Duration
@@ -35,6 +37,8 @@ type Manager struct {
 	mu      sync.Mutex
 	running map[string]*running
 	paused  map[string]store.Notice
+	// watching is false until the first reload has looked for time without polls.
+	watching bool
 }
 
 type running struct {
@@ -111,6 +115,7 @@ func (m *Manager) Reload(ctx context.Context) []string {
 		}
 	}
 	m.paused = p.paused
+	m.recordStalls(ctx, p)
 
 	for key, r := range m.running {
 		if _, ok := p.wanted[key]; !ok {
@@ -134,6 +139,8 @@ func (m *Manager) Reload(ctx context.Context) []string {
 type Plan struct {
 	wanted map[string]subscription.Subscription
 	paused map[string]store.Notice
+	// stopped holds the error behind each pause.
+	stopped map[string]error
 }
 
 // Running lists the subscriptions that would run, by key.
@@ -155,11 +162,12 @@ func (m *Manager) Plan(ctx context.Context) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	p := Plan{wanted: map[string]subscription.Subscription{}, paused: map[string]store.Notice{}}
+	p := Plan{wanted: map[string]subscription.Subscription{}, paused: map[string]store.Notice{}, stopped: map[string]error{}}
 	for _, r := range records {
 		key := r.Identity + ":" + r.Slug
 		pause := func(err error) {
 			p.paused[key] = store.Notice{Kind: store.NoticeSubscriptionPaused, SubscriptionID: r.ID, Detail: err.Error()}
+			p.stopped[key] = err
 		}
 		filterKey, err := subscription.FilterKey(m.FilterKeys, r.Source)
 		if err != nil {
@@ -184,6 +192,45 @@ func (m *Manager) Plan(ctx context.Context) (Plan, error) {
 		p.wanted[key] = sub
 	}
 	return p, nil
+}
+
+// recordStalls lets the store open an outage for every active subscription that has gone
+// too long without a successful poll. The first time, what is overdue already was so
+// before this process could poll it.
+func (m *Manager) recordStalls(ctx context.Context, p Plan) {
+	now := time.Now()
+	stall := func(key string, id int64, cause, detail string) {
+		if err := m.Store.Stall(ctx, id, cause, detail, now); err != nil {
+			m.Log.Error("cannot record outage", "subscription", key, "cause", cause, "error", err)
+		}
+	}
+	why := func(err error, fallback string) string {
+		if m.Cause != nil {
+			if cause := m.Cause(err); cause != "" {
+				return cause
+			}
+		}
+		return fallback
+	}
+	for _, key := range sortedKeys(p.wanted) {
+		var failure error
+		if r, ok := m.running[key]; ok && r.worker != nil {
+			failure = r.worker.Failure()
+		}
+		if failure == nil {
+			stall(key, p.wanted[key].ID, store.CauseNoPoll, "")
+		} else {
+			stall(key, p.wanted[key].ID, why(failure, store.CauseReadFailed), failure.Error())
+		}
+	}
+	for _, key := range sortedKeys(p.stopped) {
+		id, err := p.paused[key].SubscriptionID, p.stopped[key]
+		if !m.watching {
+			stall(key, id, store.CauseNoPoll, "")
+		}
+		stall(key, id, why(err, store.CausePaused), err.Error())
+	}
+	m.watching = true
 }
 
 func (m *Manager) notice(ctx context.Context, n store.Notice) {

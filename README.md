@@ -3,8 +3,10 @@
 Gná watches Gmail labels and reports each newly labelled message once. It is
 for people who run [Huginn](https://github.com/progamesigner/huginn), a
 self-hosted agent harness, and want an agent to hear about new mail without
-giving any program access to what the mail says. Gná asks Google only for the
-`gmail.metadata` scope and reads message ids, thread ids, labels and dates.
+giving any program access to the body of the mail. Gná asks Google only for the
+`gmail.metadata` scope. It reads message ids, thread ids, labels and dates,
+and of a newly labelled message also the sender, the subject and the headers
+that mark automatic replies.
 
 Until you tell it where to send events, Gná runs in Shadow mode: it records
 what it would report in its own database and sends nothing.
@@ -12,8 +14,9 @@ what it would report in its own database and sends nothing.
 What it does not do:
 
 - It polls, every five minutes by default. It has no push notifications.
-- An event carries a thread id and message ids, with no sender, subject or
-  body. Whatever receives the event has to look the message up itself.
+- An event carries the thread id, the message ids, and the sender, subject and
+  date of one message. It has no body and no attachments. Whatever receives
+  the event has to look those up itself.
 - It reports mail that arrives under a label or is given the label later. It
   does not report removed labels, deleted mail or read state.
 - Gmail is the only source and Huginn the only destination.
@@ -112,12 +115,13 @@ and how Gná retries.
 gna status                   # cursors, event counts per status, sinks, connectors
 gna events --limit 20        # the newest events, with delivery attempts and errors
 gna notices                  # paused subscriptions, expired cursors, revoked connectors
+gna health                   # how much of the last 7 days was polled, and every gap
 gna subscription check       # what serve would run, and where each event would go
 gna poll --once --dry-run    # reads Gmail once and lists what a poll would record
 gna connector verify         # refreshes each token and checks its account and scopes
 ```
 
-The first four only read the database. None of the six moves a cursor, records
+The first five only read the database. None of the seven moves a cursor, records
 an event or calls Huginn. `gna help` lists every command.
 
 You can run these while `serve` is running. It picks up changed subscriptions
@@ -129,6 +133,7 @@ and connectors within a minute and needs no restart.
 |---|---|
 | Authorize a Google account, from this machine or a remote one, and verify or remove it | [Google accounts](docs/connectors.md) |
 | Watch a label, change or stop a subscription, and know what is reported and what is missed | [Subscriptions and detection](docs/subscriptions.md) |
+| Find out when polling worked over a period, and when it did not and why | [Sync health](docs/health.md) |
 | Send events to Huginn, see the request it receives, or go back to Shadow mode | [Sending events to Huginn](docs/huginn.md) |
 | Set the environment, choose a database, run the container and upgrade | [Deployment](docs/deployment.md) |
 | Change the code, run the checks or cut a release | [Development](docs/development.md) |

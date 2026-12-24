@@ -53,8 +53,9 @@ existing message.
 - New messages of one thread found in the same poll become one event. A later
   reply becomes a new event for the same thread that lists only the new
   message.
-- An event holds the thread id, the message ids, the account, the trigger and
-  the history position. It holds no sender, subject or body.
+- An event holds the thread id, the message ids, the account, the trigger, the
+  history position and the [details of one message](#sender-subject-and-automatic-replies).
+  It holds no body.
 - Gná stores the events and the new cursor in one database transaction, so a
   restart or a repeated answer from Gmail does not report a message twice.
 
@@ -64,6 +65,45 @@ mail that got the label while the subscription was disabled.
 Gná polls each subscription every `GNA_POLL_INTERVAL`, five minutes by
 default. It does not receive push notifications from Gmail, so an event can be
 that much later than the mail.
+
+## Sender, subject and automatic replies
+
+For each new message Gná asks Gmail for six headers: `From`, `Subject`,
+`Auto-Submitted`, `X-Autoreply`, `X-Autorespond` and `Precedence`. It stores
+four fields with the event:
+
+| Field | Meaning |
+|---|---|
+| Sender | `Name <address>`, or only the address |
+| Subject | The decoded subject |
+| Automatic reply | `yes`, `no` or `unknown` |
+| Received | When Gmail received the message, not the date the sender wrote in it |
+
+When an event lists several messages, the fields describe the newest one that
+is not marked as an automatic reply. If all of them are, they describe the
+newest. An automatic reply therefore does not hide a person's reply that came
+in the same poll.
+
+`yes` means a header says that the message is an automatic reply:
+`Auto-Submitted: auto-replied`, `X-Autoreply`, `X-Autorespond` or
+`Precedence: auto_reply`. `no` means Gná read the headers and none says so,
+which is what mail from a person looks like, but also an automatic reply that
+does not mark itself. `unknown` means that Gná could not read the headers, or
+that `Auto-Submitted` has another value. One such value is `auto-generated`:
+it marks automatic mail, but not whether that mail is a reply.
+
+Whoever sends the mail chooses the sender and the subject, and both can be
+forged. Gná shortens each to 500 characters and removes control characters and
+invisible formatting. It does not write them to its log and does not use them
+to decide what is new.
+
+If Gmail refuses to return a message, for example because it was deleted, Gná
+records the event with an empty sender and subject, `unknown` and no date. If
+Gmail does not answer or limits the rate, the poll fails and is tried again.
+Once the last successful poll is too old by the
+[outage threshold](health.md#what-counts-as-an-outage), the event is recorded
+without the fields, and Gná does not fill them in later. Events from before
+version 0.2.0 do not have them either.
 
 ## When Gmail no longer has the history
 
@@ -80,8 +120,14 @@ A resync reads at most the 1,000 newest messages of the label. If more than
 that arrived during the gap, the older ones are not reported, and a second
 `cursor_expired` notice says that older mail may be missing.
 
+A resync does not find everything. Older mail that got the label during the
+gap is not reported, and neither is mail that lost the label again before the
+resync.
+
 A resync that fails is tried again. It leaves an error in the log of `serve`
-and no notice, and `gna status` keeps showing the old time under `SYNCED`. If
+and no notice, and `gna status` keeps showing the old time under `SYNCED`. If a
+single message in it cannot be read, the resync keeps failing, because Gná
+needs that message's date. [`gna health`](health.md) shows both cases. If
 `serve` stops between steps 2 and 3, the notices are lost, but no events are.
 
 ## Check before you rely on it
@@ -119,9 +165,12 @@ An event's status is `shadow` (recorded in Shadow mode, or cancelled by
 archiving), `pending` (waiting to be sent) or `delivered`. A notice is one of
 `subscription_paused`, `cursor_expired` and `connector_revoked`.
 
+`events` also shows the sender, subject, automatic reply and received time.
+[`gna health`](health.md) shows when polling worked over a period.
+
 `serve` also logs one JSON line with the message `detected` for every event.
 
-Gná never deletes events or notices, and has no command that does.
+Gná never deletes events, notices or outages, and has no command that does.
 
 ## Change a subscription
 
@@ -180,4 +229,5 @@ subscriptions keep running, and `serve` tries again at the next reload.
 A poll that fails for another reason, such as an error from Gmail, is retried
 after `GNA_BACKOFF_BASE`, doubling up to `GNA_BACKOFF_MAX`. The cursor stays
 where it was. These failures appear in the log of `serve` and not in
-`gna notices`.
+`gna notices`. If they last, `gna health` shows them as an
+[outage](health.md).

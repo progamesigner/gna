@@ -90,11 +90,15 @@ func (a *app) events(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tCREATED\tSUBSCRIPTION\tSTATUS\tTRIGGER\tACCOUNT\tOBJECT\tITEMS\tATTEMPTS\tLAST ERROR")
+	fmt.Fprintln(w, "ID\tCREATED\tSUBSCRIPTION\tSTATUS\tTRIGGER\tACCOUNT\tOBJECT\tITEMS\tATTEMPTS\tLAST ERROR\tRECEIVED\tAUTO REPLY\tSENDER\tSUBJECT")
 	for _, e := range events {
-		fmt.Fprintf(w, "%d\t%s\t%s:%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n", e.ID, e.CreatedAt.Format(time.RFC3339),
+		received := "-"
+		if !e.ReceivedAt.IsZero() {
+			received = e.ReceivedAt.UTC().Format(time.RFC3339)
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s:%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n", e.ID, e.CreatedAt.Format(time.RFC3339),
 			e.Identity, e.Subscription, e.Status, e.Trigger, e.Account, e.ObjectID, strings.Join(e.ItemIDs, ","),
-			e.Attempts, oneLine(e.LastError))
+			e.Attempts, oneLine(e.LastError), received, e.AutoReply, e.Sender, e.Subject)
 	}
 	return w.Flush()
 }
