@@ -44,13 +44,12 @@ func (s *serving) tick() error {
 // lastSync moves the last successful poll into the past.
 func (h *harness) lastSync(ago time.Duration) {
 	h.t.Helper()
-	position := "1000"
+	synced := time.Now().Add(-ago)
 	if c, err := h.a.db.Cursor(h.t.Context(), h.sub.ID); err != nil {
 		h.t.Fatal(err)
 	} else if c != nil {
-		position = c.Position
-	}
-	if err := h.a.db.PutCursor(h.t.Context(), h.sub, position, time.Now().Add(-ago)); err != nil {
+		storetest.Backdate(h.t, h.dsn, h.sub.ID, synced)
+	} else if err := h.a.db.PutCursor(h.t.Context(), h.sub, "1000", synced); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -357,5 +356,38 @@ func TestTheOutageThresholdFollowsALongPollInterval(t *testing.T) {
 			t.Errorf("poll %q: threshold %v, want %v", interval, a.db.OutageAfter, want)
 		}
 		_ = a.db.Close()
+	}
+}
+
+// Losses the clock could not measure, or dated by a clock that has gone back since, still
+// show, and a sync dated in the future is not taken for a recent one.
+func TestReportWithAClockThatWentBack(t *testing.T) {
+	now := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	from := now.Add(-7 * 24 * time.Hour)
+	r := store.SubscriptionRecord{Status: subscription.StatusActive, TrackedSince: from.Add(-time.Hour)}
+	lost := func(start, end time.Time) []store.Outage {
+		return []store.Outage{{StartedAt: start, EndedAt: end, Causes: []string{store.CauseCursorExpired}, Recovered: store.RecoveredNone}}
+	}
+	for name, c := range map[string]struct {
+		synced  time.Time
+		outages []store.Outage
+		to      time.Time
+		state   string
+		gaps    int
+	}{
+		"no length":             {now, lost(now.Add(-time.Hour), now.Add(-time.Hour)), now, "ok", 1},
+		"no length at the end":  {now, lost(now, now), now, "ok", 1},
+		"in the future":         {now, lost(now.Add(time.Hour), now.Add(2*time.Hour)), now, "ok", 1},
+		"after an older period": {now, lost(now.Add(-time.Hour), now.Add(-time.Hour)), now.Add(-2 * time.Hour), "ok", 0},
+		"ended as it began":     {now, lost(from.Add(-time.Hour), from), now, "ok", 0},
+		"synced in the future":  {now.Add(time.Hour), nil, now, "failing", 1},
+		"a small step":          {now.Add(30 * time.Second), nil, now, "ok", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := report(r, &store.Cursor{SyncedAt: c.synced}, c.outages, from, c.to, now, 10*time.Minute)
+			if got.state != c.state || len(got.gaps) != c.gaps || (got.covered() == "100.00%") != (c.gaps == 0) {
+				t.Fatalf("report = %+v, covered %s", got, got.covered())
+			}
+		})
 	}
 }

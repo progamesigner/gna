@@ -94,8 +94,8 @@ func (s *Store) CreateSubscription(ctx context.Context, r SubscriptionRecord) (S
 const subscriptionColumns = `s.id, s.identity, s.slug, s.connector_id, c.kind, c.account, s.source, s.spec, s.spec_version,
 	s.route_config, s.status, s.managed_by, COALESCE(s.source_ref, ''), s.version, s.archived_at, s.created_at, s.updated_at, s.tracked_since`
 
-func (s *Store) subscriptions(ctx context.Context, where string, args ...any) ([]SubscriptionRecord, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+subscriptionColumns+`
+func (s *Store) subscriptions(ctx context.Context, db querier, where string, args ...any) ([]SubscriptionRecord, error) {
+	rows, err := db.QueryContext(ctx, s.q(`SELECT `+subscriptionColumns+`
 		FROM subscription s JOIN connector c ON c.id = s.connector_id WHERE `+where), args...)
 	if err != nil {
 		return nil, err
@@ -120,7 +120,7 @@ func (s *Store) subscriptions(ctx context.Context, where string, args ...any) ([
 }
 
 func (s *Store) one(ctx context.Context, where string, args ...any) (SubscriptionRecord, error) {
-	all, err := s.subscriptions(ctx, where, args...)
+	all, err := s.subscriptions(ctx, s.db, where, args...)
 	if err != nil {
 		return SubscriptionRecord{}, err
 	}
@@ -149,7 +149,7 @@ func (s *Store) Subscriptions(ctx context.Context, identity string, statuses ...
 			args = append(args, st)
 		}
 	}
-	return s.subscriptions(ctx, strings.Join(where, " AND ")+` ORDER BY s.identity, s.slug, s.id`, args...)
+	return s.subscriptions(ctx, s.db, strings.Join(where, " AND ")+` ORDER BY s.identity, s.slug, s.id`, args...)
 }
 
 // UpdateSubscription writes r's connector, spec, route and status if the row is still

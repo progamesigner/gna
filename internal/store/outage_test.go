@@ -188,8 +188,8 @@ func TestAFirstSyncThatNeverComesIsAnOutage(t *testing.T) {
 	})
 }
 
-// Whatever happens in whatever order, including a clock that steps back: outages never
-// overlap by more than that step, at most the last is open, and every gap between syncs over the threshold is in one.
+// Whatever happens in whatever order while the clock moves on: outages never overlap, at most
+// the last is open, and every gap between syncs over the threshold is in one.
 func TestOutagesCoverEveryLongGapOnce(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, dsn string) {
 		for seed := range uint64(5) {
@@ -201,9 +201,6 @@ func TestOutagesCoverEveryLongGapOnce(t *testing.T) {
 			now := t0
 			for range 60 {
 				step := time.Duration(r.IntN(14)) * time.Minute
-				if r.IntN(15) == 0 {
-					step = -3 * time.Minute
-				}
 				now = now.Add(step)
 				var err error
 				switch r.IntN(4) {
@@ -223,7 +220,7 @@ func TestOutagesCoverEveryLongGapOnce(t *testing.T) {
 			got := outages(t, db, sub.ID)
 			for i, o := range got {
 				if open := o.EndedAt.IsZero(); open && i < len(got)-1 || !open && o.EndedAt.Before(o.StartedAt) ||
-					i > 0 && o.StartedAt.Before(got[i-1].EndedAt.Add(-3*time.Minute)) {
+					i > 0 && o.StartedAt.Before(got[i-1].EndedAt) {
 					t.Fatalf("seed %d: outage %d of %d: %+v", seed, i, len(got), o)
 				}
 			}

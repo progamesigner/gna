@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -199,4 +200,45 @@ func TestHuginnPayloadCarriesDetailsOnlyInTheContext(t *testing.T) {
 	if raw, _ := json.Marshal(huginn.PayloadFor(store.Event{}).Context); !strings.Contains(string(raw), `"received_at":null`) {
 		t.Fatalf("context = %s", raw)
 	}
+}
+
+// Labelling an old message after a new one arrived must not make the event describe the old one.
+func TestAnEventDescribesTheNewestMessageNotTheLatestLabel(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		old := e.gmail.Add("thread", []string{"INBOX"}, time.Now().Add(-24*time.Hour))
+		e.gmail.SetHeaders(old, from("old@example.com", "old")...)
+		e.tick(baseline)
+		fresh := e.gmail.Add("thread", []string{label}, time.Time{})
+		e.gmail.SetHeaders(fresh, from("new@example.com", "new")...)
+		e.gmail.AddLabel(old, label)
+		e.tick(events(1))
+		got := e.events()[0]
+		if got.Subject != "new" || !slices.Equal(got.ItemIDs, []string{fresh, old}) || !strings.HasSuffix(got.IdempotencyKey, ":thread:"+old) {
+			t.Fatalf("event = %+v", got)
+		}
+	})
+}
+
+// A resync that starts from a sync dated in the future cannot know what it missed.
+func TestAResyncAfterTheClockWentBackPromisesNothing(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		c, err := e.db.Cursor(e.ctx, e.sub.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(3*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		e.gmail.Add("t", []string{label}, time.Time{})
+		e.gmail.ExpireHistory()
+		e.tick(events(1))
+		got, err := e.db.Outages(e.ctx, e.sub.ID, time.Now().Add(-time.Minute), time.Now().Add(time.Minute))
+		if i := slices.IndexFunc(got, func(o store.Outage) bool { return slices.Contains(o.Causes, store.CauseCursorExpired) }); err != nil ||
+			i < 0 || got[i].Recovered != store.RecoveredNone || !slices.Contains(got[i].Causes, store.CauseClockBack) {
+			t.Fatalf("outages = %+v, %v", got, err)
+		}
+	})
 }

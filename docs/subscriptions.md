@@ -79,9 +79,10 @@ four fields with the event:
 | Automatic reply | `yes`, `no` or `unknown` |
 | Received | When Gmail received the message, not the date the sender wrote in it |
 
-When an event lists several messages, the fields describe the newest one that
-is not marked as an automatic reply. If all of them are, they describe the
-newest. An automatic reply therefore does not hide a person's reply that came
+When an event lists several messages, the fields describe the one that
+Gmail received last and that is not marked as an automatic reply. If all of
+them are, they describe the one received last. The order in which they got the
+label does not matter. An automatic reply therefore does not hide a person's reply that came
 in the same poll.
 
 `yes` means a header says that the message is an automatic reply:
@@ -122,7 +123,9 @@ that arrived during the gap, the older ones are not reported, and a second
 
 A resync does not find everything. Older mail that got the label during the
 gap is not reported, and neither is mail that lost the label again before the
-resync.
+resync. If the clock of the machine was set back since the last successful poll,
+Gná starts from the present time instead, and mail from before that can be
+missing. `gna health` then shows `may be missing`.
 
 A resync that fails is tried again. It leaves an error in the log of `serve`
 and no notice, and `gna status` keeps showing the old time under `SYNCED`. If a

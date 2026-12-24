@@ -19,6 +19,7 @@ import (
 
 type harness struct {
 	t     *testing.T
+	dsn   string
 	a     *app
 	gmail *fakegmail.Server
 	sub   subscription.Subscription
@@ -45,7 +46,7 @@ func newHarness(t *testing.T, dsn string) *harness {
 		t.Fatal(err)
 	}
 	sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "Label_billing", "gmail-billing")
-	return &harness{t: t, a: a, gmail: g, sub: sub}
+	return &harness{t: t, dsn: dsn, a: a, gmail: g, sub: sub}
 }
 
 // run calls one command and returns its output, failing the test on an unexpected error.

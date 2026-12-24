@@ -142,7 +142,12 @@ func (s *Source) resync(ctx context.Context, c *Client, sub subscription.Subscri
 	if err != nil {
 		return source.Result{}, err
 	}
-	since := cursor.SyncedAt.Add(-s.ResyncSkew).UnixMilli()
+	now := time.Now()
+	since := cursor.SyncedAt
+	if since.After(now) {
+		since = now // the clock went back; a date in the future would skip new mail
+	}
+	oldest := since.Add(-s.ResyncSkew).UnixMilli()
 	var found []store.Change
 	token, complete := "", false
 scan:
@@ -166,7 +171,7 @@ scan:
 			if meta.InternalDate == 0 {
 				return source.Result{}, fmt.Errorf("message %s: missing internalDate", m.Id)
 			}
-			if meta.InternalDate < since {
+			if meta.InternalDate < oldest {
 				complete = true
 				break scan
 			}
@@ -179,6 +184,9 @@ scan:
 		token = next
 	}
 	loss := store.Loss{Cause: store.CauseCursorExpired, Recovered: store.RecoveredNewMail}
+	if store.ClockWentBack(cursor.SyncedAt, now) {
+		loss.Recovered = store.RecoveredNone // mail from before now can be new too
+	}
 	if !complete {
 		loss.Recovered = store.RecoveredNone
 		notices = append(notices, store.Notice{Kind: store.NoticeCursorExpired, SubscriptionID: sub.ID,

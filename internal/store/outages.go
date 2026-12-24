@@ -27,7 +27,13 @@ const (
 	CauseDisabled      = "disabled"
 	// CauseChanged means a new label or account took a fresh baseline.
 	CauseChanged = "changed"
+	// CauseClockBack means the last sync is dated in the future, so nobody can tell how
+	// long ago it was.
+	CauseClockBack = "clock_back"
 )
+
+// clockSlack is how far the clock may step back without casting doubt on the last sync.
+const clockSlack = time.Minute
 
 const (
 	// RecoveredAll means the cursor replayed every change, only later than usual.
@@ -65,8 +71,26 @@ func (s *Store) outageAfter() time.Duration {
 	return DefaultOutageAfter
 }
 
-// Overdue says whether a subscription last synced at synced is in an outage at now.
-func (s *Store) Overdue(synced, now time.Time) bool { return now.Sub(synced) > s.outageAfter() }
+// ClockWentBack says whether now is so far before synced, a time already past, that the
+// time since then is unknown.
+func ClockWentBack(synced, now time.Time) bool { return synced.Sub(now) > clockSlack }
+
+// Overdue says whether a subscription last synced at synced is in an outage at now. When
+// the time since then is unknown it is: a doubt must not look like coverage.
+func Overdue(synced, now time.Time, after time.Duration) bool {
+	return now.Sub(synced) > after || ClockWentBack(synced, now)
+}
+
+// Overdue is the function Overdue with this store's threshold.
+func (s *Store) Overdue(synced, now time.Time) bool { return Overdue(synced, now, s.outageAfter()) }
+
+// unnoticed starts the outage that nothing has recorded since the sync at synced.
+func unnoticed(synced, now time.Time) *Outage {
+	if ClockWentBack(synced, now) {
+		return &Outage{StartedAt: now, Causes: []string{CauseClockBack}}
+	}
+	return &Outage{StartedAt: synced}
+}
 
 // lockSubscription makes everything that opens or ends a subscription's outages take turns.
 func (s *Store) lockSubscription(ctx context.Context, tx *sql.Tx, id int64) error {
@@ -77,9 +101,50 @@ func (s *Store) lockSubscription(ctx context.Context, tx *sql.Tx, id int64) erro
 	return err
 }
 
+// Health is what one subscription's coverage is worked out from.
+type Health struct {
+	SubscriptionRecord
+	// Cursor is nil before the first sync and while the subscription is disabled.
+	Cursor *Cursor
+	// Outages are those that had not ended before the period, oldest first.
+	Outages []Outage
+}
+
+// Health reads the unarchived subscriptions, of one identity unless it is empty, with
+// their cursors and the outages since from. It is one snapshot: a poll that finishes
+// meanwhile shows in all of it or in none.
+func (s *Store) Health(ctx context.Context, identity string, from time.Time) ([]Health, error) {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.postgres {
+		opts.Isolation = sql.LevelRepeatableRead // a SQLite read transaction already is a snapshot
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	records, err := s.subscriptions(ctx, tx, `(CAST(? AS TEXT) = '' OR s.identity = ?) AND s.status <> 'archived'
+		ORDER BY s.identity, s.slug, s.id`, identity, identity)
+	if err != nil {
+		return nil, err
+	}
+	var out []Health
+	for _, r := range records {
+		h := Health{SubscriptionRecord: r}
+		if h.Cursor, err = s.cursor(ctx, tx, r.ID); err != nil {
+			return nil, err
+		}
+		if h.Outages, err = s.outages(ctx, tx, `subscription_id = ? AND (ended_at IS NULL OR ended_at >= ?)`, r.ID, s.ts(from)); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
 // Outages returns the subscription's outages that touch the time from from to to, oldest first.
 func (s *Store) Outages(ctx context.Context, subscriptionID int64, from, to time.Time) ([]Outage, error) {
-	return s.outages(ctx, s.db, `subscription_id = ? AND started_at < ? AND (ended_at IS NULL OR ended_at > ?)`,
+	return s.outages(ctx, s.db, `subscription_id = ? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)`,
 		subscriptionID, s.ts(to), s.ts(from))
 }
 
@@ -115,24 +180,25 @@ func (s *Store) openOutage(ctx context.Context, tx *sql.Tx, subscriptionID int64
 	return &open[0], nil
 }
 
-// saveOutage inserts o, or updates it when it has an id.
+// saveOutage inserts o, or updates it when it has an id. No outage starts after now: when
+// the clock went back, one that seems to is dated now, where people look for it.
 func (s *Store) saveOutage(ctx context.Context, tx *sql.Tx, subscriptionID int64, o Outage, now time.Time) error {
 	causes, _ := json.Marshal(o.Causes)
-	if !o.EndedAt.IsZero() && o.EndedAt.Before(o.StartedAt) {
-		o.EndedAt = o.StartedAt // the clock stepped back
+	if o.StartedAt.After(now) {
+		o.StartedAt = now
 	}
 	o.Detail = strings.ReplaceAll(strings.ToValidUTF8(o.Detail, "\ufffd"), "\x00", "") // PostgreSQL refuses these
 	if detail := []rune(o.Detail); len(detail) > 500 {
 		o.Detail = string(detail[:500])
 	}
-	args := []any{string(causes), o.Detail, s.nullTS(o.EndedAt), nullText(o.Recovered), s.ts(now)}
+	args := []any{string(causes), o.Detail, s.nullTS(o.EndedAt), nullText(o.Recovered), s.ts(now), s.ts(o.StartedAt)}
 	if o.ID != 0 {
-		_, err := s.exec(ctx, tx, `UPDATE sync_outage SET causes = ?, detail = ?, ended_at = ?, recovered = ?, updated_at = ? WHERE id = ?`,
+		_, err := s.exec(ctx, tx, `UPDATE sync_outage SET causes = ?, detail = ?, ended_at = ?, recovered = ?, updated_at = ?, started_at = ? WHERE id = ?`,
 			append(args, o.ID)...)
 		return err
 	}
-	_, err := s.exec(ctx, tx, `INSERT INTO sync_outage (causes, detail, ended_at, recovered, updated_at, created_at, subscription_id, started_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, append(args, s.ts(now), subscriptionID, s.ts(o.StartedAt))...)
+	_, err := s.exec(ctx, tx, `INSERT INTO sync_outage (causes, detail, ended_at, recovered, updated_at, started_at, created_at, subscription_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, append(args, s.ts(now), subscriptionID)...)
 	return err
 }
 
@@ -175,12 +241,14 @@ func (s *Store) Stall(ctx context.Context, subscriptionID int64, cause, detail s
 		if !s.Overdue(last.Time, now) {
 			return nil
 		}
-		open = &Outage{StartedAt: last.Time}
-	} else if cause == CauseNoPoll || slices.Contains(open.Causes, cause) && open.Detail == detail {
+		open = unnoticed(last.Time, now)
+	} else if !open.StartedAt.After(now) && (cause == CauseNoPoll || slices.Contains(open.Causes, cause) && open.Detail == detail) {
 		return nil
 	}
-	open.addCause(cause)
-	open.Detail = detail
+	if cause != CauseNoPoll || len(open.Causes) == 0 {
+		open.addCause(cause)
+		open.Detail = detail
+	}
 	if err := s.saveOutage(ctx, tx, subscriptionID, *open, now); err != nil {
 		return err
 	}
@@ -188,7 +256,8 @@ func (s *Store) Stall(ctx context.Context, subscriptionID int64, cause, detail s
 }
 
 // endOutage ends the open outage, or records the gap since prev that nothing noticed. A
-// gap below the threshold counts only when changes in it can be lost.
+// gap below the threshold counts only when changes in it can be lost, and then it counts
+// even if the clock did not move.
 func (s *Store) endOutage(ctx context.Context, tx *sql.Tx, sub subscription.Subscription, prev *Cursor, at time.Time, losses []Loss) error {
 	if prev != nil && !prev.Matches(sub) {
 		losses = append(losses, Loss{CauseChanged, RecoveredNone})
@@ -197,11 +266,10 @@ func (s *Store) endOutage(ctx context.Context, tx *sql.Tx, sub subscription.Subs
 	if err != nil {
 		return err
 	}
-	if o == nil && prev != nil && at.After(prev.SyncedAt) {
-		if s.Overdue(prev.SyncedAt, at) {
-			o = &Outage{StartedAt: prev.SyncedAt, Causes: []string{CauseNoPoll}}
-		} else if len(losses) > 0 {
-			o = &Outage{StartedAt: prev.SyncedAt}
+	if o == nil && prev != nil && (len(losses) > 0 || s.Overdue(prev.SyncedAt, at)) {
+		o = unnoticed(prev.SyncedAt, at)
+		if len(o.Causes) == 0 && s.Overdue(prev.SyncedAt, at) {
+			o.addCause(CauseNoPoll)
 		}
 	}
 	if o != nil {
@@ -219,7 +287,8 @@ func (s *Store) endOutage(ctx context.Context, tx *sql.Tx, sub subscription.Subs
 			return err
 		}
 	}
-	_, err = s.exec(ctx, tx, `UPDATE subscription SET tracked_since = ? WHERE id = ? AND tracked_since IS NULL`, s.ts(at), sub.ID)
+	_, err = s.exec(ctx, tx, `UPDATE subscription SET tracked_since = ? WHERE id = ? AND (tracked_since IS NULL OR tracked_since > ?)`,
+		s.ts(at), sub.ID, s.ts(at))
 	return err
 }
 

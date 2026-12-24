@@ -266,6 +266,18 @@ type Change struct {
 	Details
 }
 
+// describesBetterThan ranks two changes of one object as the source of its event's
+// details. It looks at the items only, because a source may see an old item last.
+func (c Change) describesBetterThan(d Change) bool {
+	if auto := c.AutoReply == AutoReplyYes; auto != (d.AutoReply == AutoReplyYes) {
+		return !auto
+	}
+	if !c.ReceivedAt.Equal(d.ReceivedAt) {
+		return c.ReceivedAt.After(d.ReceivedAt)
+	}
+	return c.Item > d.Item
+}
+
 // Details describe one item. Sender and Subject are untrusted text, for reading only:
 // never use them to identify, deduplicate or authorize anything, and never log them.
 type Details struct {
@@ -301,8 +313,8 @@ type Event struct {
 	Attempts       int
 	LastError      string
 	CreatedAt      time.Time
-	// Details are those of the newest item that is not an automatic reply, or of the
-	// newest when all are, so an automatic reply never hides a person's.
+	// Details are those of the item received last that is not an automatic reply, or of the
+	// last when all are, so an automatic reply never hides a person's.
 	Details
 }
 
@@ -363,7 +375,7 @@ func (s *Store) Preview(ctx context.Context, sub subscription.Subscription, chan
 func (s *Store) plan(ctx context.Context, db querier, sub subscription.Subscription, changes []Change, position string, at time.Time, status string) ([]Event, error) {
 	var objects []string
 	byObject := map[string][]string{}
-	details := map[string]Details{}
+	described := map[string]Change{}
 	seen := map[string]bool{}
 	for _, c := range changes {
 		if seen[c.Item] {
@@ -383,8 +395,8 @@ func (s *Store) plan(ctx context.Context, db querier, sub subscription.Subscript
 		if c.AutoReply == "" {
 			c.AutoReply = AutoReplyUnknown
 		}
-		if c.AutoReply != AutoReplyYes || byObject[c.Object] == nil || details[c.Object].AutoReply == AutoReplyYes {
-			details[c.Object] = c.Details
+		if was, ok := described[c.Object]; !ok || c.describesBetterThan(was) {
+			described[c.Object] = c
 		}
 		byObject[c.Object] = append(byObject[c.Object], c.Item)
 	}
@@ -404,7 +416,7 @@ func (s *Store) plan(ctx context.Context, db querier, sub subscription.Subscript
 			IdempotencyKey: idempotencyKey(sub, object, ids[len(ids)-1]),
 			Status:         status,
 			CreatedAt:      at,
-			Details:        details[object],
+			Details:        described[object].Details,
 		})
 	}
 	return events, nil

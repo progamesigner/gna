@@ -26,7 +26,7 @@ personal:billing  2026-12-26T03:10:00Z  2026-12-26T04:30:00Z  1h20m0s    no_poll
 The command only reads the database, so it also works while `serve` is
 stopped. It shows active and disabled subscriptions, not archived ones. It
 does not judge the period. A period without any gap shows `100.00%`, and any
-gap at all makes it less.
+gap at all makes it less. Time in two gaps at once counts once.
 
 Gná only records outages. It sends no message about them, and they do not
 appear in `gna notices`.
@@ -48,6 +48,12 @@ is recorded about 11 minutes after the last successful poll, so within 15
 minutes while `serve` runs. That does not hold with a `GNA_POLL_INTERVAL`
 longer than 5 minutes, since the threshold grows with it, or with a
 `GNA_RELOAD_INTERVAL` of several minutes.
+
+Gná dates everything by the clock of its machine. If that clock was set back
+by more than a minute since the last successful poll, Gná cannot tell how long
+ago that poll was, so it records an outage with the cause `clock_back`. Its
+start and length are not reliable, and it can have no length at all. A clock
+that was set forward makes a gap look longer than it was.
 
 While `serve` is stopped nothing can record the outage, so `gna health` works
 it out from the last successful poll. It uses the `GNA_POLL_INTERVAL` of its
@@ -76,6 +82,7 @@ the first one began it.
 | `read_failed` | Polls failed. `DETAIL` has the last error |
 | `disabled` | Someone disabled the subscription |
 | `changed` | The label or account changed, and the new one started from a fresh baseline |
+| `clock_back` | The clock was set back, so the time since the last successful poll is unknown |
 | `no_record` | The time before the first successful poll, or before the upgrade to version 0.2.0 |
 
 `MAIL` says what the poll that ended the gap caught up on:

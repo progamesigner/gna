@@ -21,7 +21,8 @@ const causeNoRecord = "no_record"
 
 type gap struct {
 	store.Outage
-	// within is the part inside the period.
+	// start and within are the part inside the period.
+	start  time.Time
 	within time.Duration
 }
 
@@ -34,15 +35,24 @@ type coverage struct {
 	gaps     []gap
 }
 
-// covered is rounded down, so any gap at all shows as less than 100%.
+// covered is the share of the period in no gap. Gaps can overlap when the clock went back,
+// so each moment counts once. It is rounded down, and any gap shows as less than 100%.
 func (c coverage) covered() string {
-	missing := time.Duration(0)
-	for _, g := range c.gaps {
-		missing += g.within
+	gaps := slices.SortedFunc(slices.Values(c.gaps), func(a, b gap) int { return a.start.Compare(b.start) })
+	var missing time.Duration
+	var until time.Time
+	for _, g := range gaps {
+		start, end := g.start, g.start.Add(g.within)
+		if start.Before(until) {
+			start = until
+		}
+		if end.After(start) {
+			missing += end.Sub(start)
+			until = end
+		}
 	}
-	ok := (c.period - missing).Seconds() / c.period.Seconds()
-	hundredths := int(ok * 10000)
-	if missing > 0 {
+	hundredths := (c.period - missing).Microseconds() * 10000 / max(c.period.Microseconds(), 1)
+	if len(c.gaps) > 0 {
 		hundredths = min(hundredths, 9999)
 	}
 	return fmt.Sprintf("%d.%02d%%", hundredths/100, hundredths%100)
@@ -72,9 +82,13 @@ func report(r store.SubscriptionRecord, cursor *store.Cursor, outages []store.Ou
 			}
 		}
 	}
-	if !open && cursor != nil && now.Sub(cursor.SyncedAt) > threshold {
+	if !open && cursor != nil && store.Overdue(cursor.SyncedAt, now, threshold) {
 		open = true
-		outages = append(slices.Clone(outages), store.Outage{StartedAt: cursor.SyncedAt, Causes: []string{store.CauseNoPoll}})
+		cause := store.CauseNoPoll
+		if store.ClockWentBack(cursor.SyncedAt, now) {
+			cause = store.CauseClockBack
+		}
+		outages = append(slices.Clone(outages), store.Outage{StartedAt: cursor.SyncedAt, Causes: []string{cause}})
 	}
 	switch {
 	case r.Status == subscription.StatusDisabled:
@@ -97,14 +111,19 @@ func report(r store.SubscriptionRecord, cursor *store.Cursor, outages []store.Ou
 	}
 	for _, o := range outages {
 		start, end := o.StartedAt, o.EndedAt
+		// An outage without a length is one the clock could not measure.
+		instant := end.Equal(start)
+		if start.After(now) && !to.Before(now) {
+			start, end, instant = to, to, true // dated by a clock that has gone back since
+		}
 		if end.IsZero() || end.After(to) {
 			end = to
 		}
 		if start.Before(from) {
 			start = from
 		}
-		if d := end.Sub(start); d > 0 {
-			c.gaps = append(c.gaps, gap{o, d})
+		if d := end.Sub(start); d > 0 || d == 0 && instant {
+			c.gaps = append(c.gaps, gap{o, start, d})
 		}
 	}
 	return c
@@ -166,7 +185,7 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 	if !from.Before(to) {
 		return errors.New("the period is empty: --from must be before --to and before now")
 	}
-	records, err := a.db.Subscriptions(ctx, *identity, subscription.StatusActive, subscription.StatusDisabled)
+	records, err := a.db.Health(ctx, *identity, from)
 	if err != nil {
 		return err
 	}
@@ -175,15 +194,7 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 	fmt.Fprintln(w, "SUBSCRIPTION\tACCOUNT\tSTATE\tLAST SYNC\tCOVERED\tGAPS\tLONGEST")
 	var all []coverage
 	for _, r := range records {
-		cursor, err := a.db.Cursor(ctx, r.ID)
-		if err != nil {
-			return err
-		}
-		outages, err := a.db.Outages(ctx, r.ID, from, now)
-		if err != nil {
-			return err
-		}
-		c := report(r, cursor, outages, from, to, now, cmp.Or(a.db.OutageAfter, store.DefaultOutageAfter))
+		c := report(r.SubscriptionRecord, r.Cursor, r.Outages, from, to, now, cmp.Or(a.db.OutageAfter, store.DefaultOutageAfter))
 		all = append(all, c)
 		last := "-"
 		if !c.lastSync.IsZero() {

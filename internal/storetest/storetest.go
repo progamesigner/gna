@@ -117,3 +117,27 @@ func Subscription(t *testing.T, db *store.Store, identity, slug, account, label,
 	}
 	return sub
 }
+
+// Backdate makes the subscription's last sync look as if it happened at synced. Putting an
+// older cursor instead would be a clock that went back, which is an outage of its own.
+func Backdate(t *testing.T, dsn string, subscriptionID int64, synced time.Time) {
+	t.Helper()
+	driver, query, value := "sqlite", `UPDATE subscription_cursor SET synced_at = ? WHERE subscription_id = ?`, any(synced.UTC().Format("2006-01-02T15:04:05.000Z"))
+	if strings.HasPrefix(dsn, "postgres") {
+		driver, query, value = "pgx", `UPDATE subscription_cursor SET synced_at = $1 WHERE subscription_id = $2`, synced
+	} else {
+		dsn = "file:" + dsn + "?_pragma=busy_timeout(5000)"
+	}
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	res, err := db.Exec(query, value, subscriptionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("backdated %d cursors", n)
+	}
+}
