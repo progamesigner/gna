@@ -159,7 +159,6 @@ func TestAFailingResyncIsAnExpiredCursor(t *testing.T) {
 		h.gmail.ExpireHistory()
 		id := h.gmail.Add("t", []string{"Label_billing"}, time.Time{})
 		h.gmail.FailMessage(id, 400)
-		h.gmail.ExpireHistory()
 		if err := s.tick(); err == nil {
 			t.Fatal("resync did not fail")
 		}
@@ -168,8 +167,12 @@ func TestAFailingResyncIsAnExpiredCursor(t *testing.T) {
 		if h.outage(true, store.CauseCursorExpired).RecoveredItems != nil {
 			t.Fatal("failed scan recorded a count")
 		}
-		h.gmail.FailMessage(id, 0)
 		h.gmail.Add("t", []string{"Label_billing"}, time.Time{})
+		// Drain any in-flight retry from before the second message arrived.
+		if err := s.tick(); err == nil {
+			t.Fatal("resync did not fail")
+		}
+		h.gmail.FailMessage(id, 0)
 		if err := s.tick(); err != nil {
 			t.Fatal(err)
 		}
