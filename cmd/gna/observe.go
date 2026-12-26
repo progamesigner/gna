@@ -58,7 +58,42 @@ func (a *app) status(ctx context.Context, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "\nConnectors: %d active, %d revoked, %d removed (gna connector list)\n",
 		byStatus[store.ConnectorActive], byStatus[store.ConnectorRevoked], byStatus[store.ConnectorRemoved])
-	return nil
+	watches, err := a.db.GmailWatches(ctx, "")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "\nWatches:")
+	if len(watches) == 0 {
+		fmt.Fprintln(out, "No Gmail watches (polling-only mode).")
+		return nil
+	}
+	return a.writeWatches(out, watches, true)
+}
+
+func (a *app) writeWatches(out io.Writer, watches []store.GmailWatch, includeIdentity bool) error {
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	if includeIdentity {
+		fmt.Fprintln(w, "CONNECTOR\tIDENTITY\tSTATE\tEXPIRES\tRENEWED\tLAST ERROR")
+	} else {
+		fmt.Fprintln(w, "CONNECTOR\tSTATE\tEXPIRES\tRENEWED\tLAST ERROR")
+	}
+	now := a.clock()
+	warnBefore := a.watchWarnBefore()
+	for _, gw := range watches {
+		exp, ren := "-", "-"
+		if !gw.ExpiresAt.IsZero() {
+			exp = gw.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		if !gw.RenewedAt.IsZero() {
+			ren = gw.RenewedAt.UTC().Format(time.RFC3339)
+		}
+		if includeIdentity {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", gw.Ref(), gw.Identity, gw.State(now, warnBefore), exp, ren, oneLine(gw.LastError))
+		} else {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", gw.Ref(), gw.State(now, warnBefore), exp, ren, oneLine(gw.LastError))
+		}
+	}
+	return w.Flush()
 }
 
 func limitFlag(fs *flag.FlagSet) *int {

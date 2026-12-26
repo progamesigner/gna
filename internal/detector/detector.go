@@ -22,6 +22,29 @@ type Sink interface {
 	Deliver(context.Context, store.Event) error
 }
 
+// Trigger says what started a tick: a periodic fallback poll or a push notification hint.
+type Trigger string
+
+const (
+	TriggerPoll Trigger = "poll"
+	TriggerHint Trigger = "hint"
+)
+
+type triggerKey struct{}
+
+// WithTrigger tags ctx with the reason a tick is running.
+func WithTrigger(ctx context.Context, t Trigger) context.Context {
+	return context.WithValue(ctx, triggerKey{}, t)
+}
+
+// TriggerFromContext returns the tick trigger in ctx, defaulting to TriggerPoll.
+func TriggerFromContext(ctx context.Context) Trigger {
+	if t, ok := ctx.Value(triggerKey{}).(Trigger); ok && t != "" {
+		return t
+	}
+	return TriggerPoll
+}
+
 type Detector struct {
 	Sources map[string]source.Source
 	Store   *store.Store
@@ -29,7 +52,10 @@ type Detector struct {
 	// mode: events are recorded and logged, never sent. It is read on every tick, so
 	// turning a sink on or off needs no restart.
 	Sink func(ctx context.Context, identity, trigger string) (Sink, error)
-	Log  *slog.Logger
+	// PushActive reports whether push notifications are configured for sub. When true,
+	// newly recorded items on a periodic fallback poll count as reconciliation catch-ups.
+	PushActive func(ctx context.Context, sub subscription.Subscription) (bool, error)
+	Log        *slog.Logger
 }
 
 type Outcome struct {
@@ -60,7 +86,20 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	if res.Baseline {
 		return Outcome{Baseline: true}, d.Store.PutCursor(ctx, sub, res.Version, time.Now())
 	}
-	events, err := d.Store.Record(ctx, sub, res.Changes, res.Version, time.Now(), status(sink), res.Losses...)
+	fallback := false
+	if TriggerFromContext(ctx) == TriggerPoll && d.PushActive != nil {
+		active, err := d.PushActive(ctx, sub)
+		if err != nil {
+			return Outcome{}, fmt.Errorf("check push mode: %w", err)
+		}
+		fallback = active
+	}
+	var events []store.Event
+	if fallback {
+		events, err = d.Store.RecordFallback(ctx, sub, res.Changes, res.Version, time.Now(), status(sink), res.Losses...)
+	} else {
+		events, err = d.Store.Record(ctx, sub, res.Changes, res.Version, time.Now(), status(sink), res.Losses...)
+	}
 	if err != nil {
 		return Outcome{}, err
 	}

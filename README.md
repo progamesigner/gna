@@ -13,7 +13,8 @@ what it would report in its own database and sends nothing.
 
 What it does not do:
 
-- It polls, every five minutes by default. It has no push notifications.
+- By default it polls every five minutes. Optional Gmail Pub/Sub pull hints wake
+  it sooner, while periodic polling stays on as a fallback.
 - An event carries the thread id, the message ids, and the sender, subject and
   date of one message. It has no body and no attachments. Whatever receives
   the event has to look those up itself.
@@ -54,6 +55,9 @@ Sinks:
 No sinks: every trigger is in Shadow mode.
 
 Connectors: 0 active, 0 revoked, 0 removed (gna connector list)
+
+Watches:
+No Gmail watches (polling-only mode).
 ```
 
 ### Watch a label
@@ -114,7 +118,7 @@ and how Gná retries.
 ```sh
 gna status                   # cursors, event counts per status, sinks, connectors
 gna events --limit 20        # the newest events, with delivery attempts and errors
-gna notices                  # paused subscriptions, expired cursors, revoked connectors
+gna notices                  # paused subscriptions, expired cursors, revoked connectors, watch alerts
 gna health                   # how much of the last 7 days was polled, and every gap
 gna subscription check       # what serve would run, and where each event would go
 gna poll --once --dry-run    # reads Gmail once and lists what a poll would record

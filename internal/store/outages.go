@@ -110,6 +110,8 @@ type Health struct {
 	Cursor *Cursor
 	// Outages are those that had not ended before the period, oldest first.
 	Outages []Outage
+	// Catchups are fallback-poll catch-up rows recorded since from, oldest first.
+	Catchups []ReconcileCatchup
 }
 
 // Health reads the unarchived subscriptions, of one identity unless it is empty, with
@@ -137,6 +139,9 @@ func (s *Store) Health(ctx context.Context, identity string, from time.Time) ([]
 			return nil, err
 		}
 		if h.Outages, err = s.outages(ctx, tx, `subscription_id = ? AND (ended_at IS NULL OR ended_at >= ?)`, r.ID, s.ts(from)); err != nil {
+			return nil, err
+		}
+		if h.Catchups, err = s.catchups(ctx, tx, `subscription_id = ? AND recorded_at >= ?`, r.ID, s.ts(from)); err != nil {
 			return nil, err
 		}
 		out = append(out, h)

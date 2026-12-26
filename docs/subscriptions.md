@@ -63,8 +63,44 @@ What is not reported: a label being removed, mail being deleted or read, and
 mail that got the label while the subscription was disabled.
 
 Gná polls each subscription every `GNA_POLL_INTERVAL`, five minutes by
-default. It does not receive push notifications from Gmail, so an event can be
-that much later than the mail.
+default. When you configure [Gmail Pub/Sub](#push-notifications-gmail-watch-and-pubsub),
+push notifications wake the account's subscriptions sooner and periodic polling
+stays on as a fallback.
+
+## Push notifications (Gmail watch and Pub/Sub)
+
+Without Pub/Sub configuration, Gná polls only. To receive earlier wake-up hints
+from Gmail, configure a Google Cloud Pub/Sub topic and pull subscription with a
+service account JSON key that has `roles/pubsub.subscriber` on the subscription
+(and grant Gmail publish access on the topic):
+
+```sh
+gna gmail pubsub set --topic projects/PROJECT/topics/TOPIC \
+  --subscription projects/PROJECT/subscriptions/SUBSCRIPTION < sa-key.json
+gna gmail pubsub show
+gna gmail pubsub remove
+```
+
+`gmail pubsub set` encrypts the service account key in the database and never
+prints it. `serve` picks up changes at the next `GNA_RELOAD_INTERVAL` without a
+restart and listens on no port (it pulls from Pub/Sub outbound).
+
+- `serve` registers and renews one Gmail `watch` per Google connector that has
+  active Gmail subscriptions, filtered to the labels watched on that account.
+  It uses the existing `gmail.metadata` scope and needs no extra Gmail scope.
+- `serve` renews a watch when its remaining lifetime drops to
+  `GNA_WATCH_RENEW_BEFORE` (48 hours by default), or when the topic or watched
+  labels change.
+- If a watch cannot be renewed and enters `GNA_WATCH_WARN_BEFORE` (24 hours by
+  default), Gná writes one `watch_expiring` notice. If the watch expires, Gná
+  writes one `watch_expired` notice. If the first registration fails, Gná
+  writes one `watch_failed` notice. Renewal clears the error and resets the
+  alert state once the new expiration is past the warning window.
+- Push notifications are hints only. Gná still reads Gmail history from its
+  durable cursor, deduplicates reported messages and keeps polling every
+  `GNA_POLL_INTERVAL` as a fallback. If push stops or misses mail, fallback
+  polling catches it and records the count of newly caught messages for
+  [`gna health`](health.md).
 
 ## Sender, subject and automatic replies
 
@@ -166,7 +202,8 @@ only read.
 
 An event's status is `shadow` (recorded in Shadow mode, or cancelled by
 archiving), `pending` (waiting to be sent) or `delivered`. A notice is one of
-`subscription_paused`, `cursor_expired` and `connector_revoked`.
+`subscription_paused`, `cursor_expired`, `connector_revoked`,
+`watch_expiring`, `watch_expired` and `watch_failed`.
 
 `events` also shows the sender, subject, automatic reply and received time.
 [`gna health`](health.md) shows when polling worked over a period.

@@ -170,7 +170,7 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 	if fs.NArg() > 0 {
 		return errors.New("usage: gna health [--identity NAME] [--from TIME] [--to TIME]")
 	}
-	now := time.Now().UTC()
+	now := a.clock()
 	to, err := parseTime("to", *toFlag, now)
 	if err != nil {
 		return err
@@ -189,9 +189,13 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	watches, err := a.db.GmailWatches(ctx, *identity)
+	if err != nil {
+		return err
+	}
 	fmt.Fprintf(out, "%s to %s\n\n", from.Format(time.RFC3339), to.Format(time.RFC3339))
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "SUBSCRIPTION\tACCOUNT\tSTATE\tLAST SYNC\tCOVERED\tGAPS\tLONGEST")
+	fmt.Fprintln(w, "SUBSCRIPTION\tACCOUNT\tSTATE\tLAST SYNC\tCOVERED\tGAPS\tLONGEST\tFALLBACK")
 	var all []coverage
 	for _, r := range records {
 		c := report(r.SubscriptionRecord, r.Cursor, r.Outages, from, to, now, cmp.Or(a.db.OutageAfter, store.DefaultOutageAfter))
@@ -200,7 +204,13 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 		if !c.lastSync.IsZero() {
 			last = c.lastSync.UTC().Format(time.RFC3339)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n", c.name, c.account, c.state, last, c.covered(), len(c.gaps), c.longest().Round(time.Second))
+		fallback := 0
+		for _, cu := range r.Catchups {
+			if !cu.RecordedAt.Before(from) && !cu.RecordedAt.After(to) {
+				fallback += cu.Items
+			}
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%d\n", c.name, c.account, c.state, last, c.covered(), len(c.gaps), c.longest().Round(time.Second), fallback)
 	}
 	if err := w.Flush(); err != nil {
 		return err
@@ -221,5 +231,12 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 				g.within.Round(time.Second), strings.Join(g.Causes, ","), mail, oneLine(g.Detail))
 		}
 	}
-	return w.Flush()
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	if len(watches) > 0 {
+		fmt.Fprintln(out, "\nWatches:")
+		return a.writeWatches(out, watches, *identity == "")
+	}
+	return nil
 }

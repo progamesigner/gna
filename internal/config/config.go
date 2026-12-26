@@ -14,13 +14,15 @@ import (
 
 type Config struct {
 	// DatabaseURL is a SQLite path or a postgres:// URL.
-	DatabaseURL    string
-	Box            *secret.Box
-	PollInterval   time.Duration
-	ReloadInterval time.Duration
-	ResyncSkew     time.Duration
-	BackoffBase    time.Duration
-	BackoffMax     time.Duration
+	DatabaseURL      string
+	Box              *secret.Box
+	PollInterval     time.Duration
+	ReloadInterval   time.Duration
+	ResyncSkew       time.Duration
+	BackoffBase      time.Duration
+	BackoffMax       time.Duration
+	WatchRenewBefore time.Duration
+	WatchWarnBefore  time.Duration
 }
 
 func Load(env func(string) string) (Config, error) {
@@ -47,12 +49,17 @@ func Load(env func(string) string) (Config, error) {
 		{"GNA_RESYNC_SKEW", "5m", &c.ResyncSkew},
 		{"GNA_BACKOFF_BASE", "1s", &c.BackoffBase},
 		{"GNA_BACKOFF_MAX", "5m", &c.BackoffMax},
+		{"GNA_WATCH_RENEW_BEFORE", "48h", &c.WatchRenewBefore},
+		{"GNA_WATCH_WARN_BEFORE", "24h", &c.WatchWarnBefore},
 	} {
 		v, err := time.ParseDuration(get(d.name, d.fallback))
 		if err != nil || v <= 0 {
 			errs = append(errs, fmt.Errorf("%s must be a positive duration", d.name))
 		}
 		*d.dst = v
+	}
+	if c.WatchRenewBefore > 0 && c.WatchWarnBefore > 0 && c.WatchWarnBefore >= c.WatchRenewBefore {
+		errs = append(errs, errors.New("GNA_WATCH_WARN_BEFORE must be shorter than GNA_WATCH_RENEW_BEFORE"))
 	}
 	return c, errors.Join(errs...)
 }

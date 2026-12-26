@@ -38,6 +38,11 @@ type result struct {
 	err error
 }
 
+type tickReq struct {
+	trigger detector.Trigger
+	reply   chan result
+}
+
 // Worker ticks every Poll as the periodic catch-up, ticks at once on a hint, and backs
 // off after a failed tick. A panic in a tick counts as a failed tick.
 type Worker struct {
@@ -48,7 +53,7 @@ type Worker struct {
 	log     *slog.Logger
 
 	hints  chan struct{}
-	now    chan chan result
+	now    chan tickReq
 	cancel context.CancelFunc
 	done   chan struct{}
 	// failure is why the last tick failed, or nil.
@@ -60,7 +65,7 @@ func StartWorker(sub subscription.Subscription, tick TickFunc, poll time.Duratio
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &Worker{
 		sub: sub, tick: tick, poll: poll, backoff: backoff, log: log.With("subscription", sub.Key()),
-		hints: make(chan struct{}, 1), now: make(chan chan result), cancel: cancel, done: make(chan struct{}),
+		hints: make(chan struct{}, 1), now: make(chan tickReq), cancel: cancel, done: make(chan struct{}),
 	}
 	go w.supervise(ctx)
 	return w
@@ -77,8 +82,9 @@ func (w *Worker) Hint() {
 // TickNow runs one tick and returns its result (for tests and tooling).
 func (w *Worker) TickNow(ctx context.Context) (detector.Outcome, error) {
 	reply := make(chan result, 1)
+	req := tickReq{trigger: detector.TriggerFromContext(ctx), reply: reply}
 	select {
-	case w.now <- reply:
+	case w.now <- req:
 	case <-ctx.Done():
 		return detector.Outcome{}, ctx.Err()
 	case <-w.done:
@@ -126,14 +132,26 @@ func (w *Worker) loop(ctx context.Context) {
 	failures := 0
 	for {
 		var reply chan result
+		trigger := detector.TriggerPoll
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
 		case <-w.hints:
-		case reply = <-w.now:
+			trigger = detector.TriggerHint
+		default:
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.hints:
+				trigger = detector.TriggerHint
+			case <-timer.C:
+				trigger = detector.TriggerPoll
+			case req := <-w.now:
+				reply = req.reply
+				trigger = req.trigger
+			}
 		}
-		r := w.run(ctx)
+		r := w.run(detector.WithTrigger(ctx, trigger))
 		if r.err == nil {
 			w.failure.Store(nil)
 		} else if ctx.Err() == nil {

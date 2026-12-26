@@ -29,6 +29,7 @@ import (
 	"github.com/progamesigner/gna/internal/gmail"
 	"github.com/progamesigner/gna/internal/huginn"
 	"github.com/progamesigner/gna/internal/oauth"
+	"github.com/progamesigner/gna/internal/pubsub"
 	"github.com/progamesigner/gna/internal/secret"
 	"github.com/progamesigner/gna/internal/source"
 	"github.com/progamesigner/gna/internal/store"
@@ -49,6 +50,10 @@ const usage = `Usage: gna <command>
   connector verify [REF]...               check every connector, or the ones named (e.g. google:me@example.com)
   connector remove REF
   gmail labels --account EMAIL            list the account's label ids, for --label
+  gmail pubsub set --topic TOPIC --subscription SUBSCRIPTION
+                                          enable Gmail Pub/Sub push hints; reads the service account JSON key from stdin
+  gmail pubsub show                       show the configured Pub/Sub topic and subscription
+  gmail pubsub remove                     disable Gmail Pub/Sub push hints (back to polling-only mode)
   subscription add --identity NAME --slug NAME --account EMAIL --label LABEL --trigger NAME [--disabled]
   subscription list [--identity NAME] [--all]
   subscription update IDENTITY:SLUG [--account EMAIL] [--label LABEL] [--trigger NAME] [--if-version N]
@@ -69,7 +74,7 @@ const usage = `Usage: gna <command>
   sink list
 
 Environment: GNA_DATABASE_URL (SQLite path or postgres:// URL), GNA_SECRET_KEY, and for
-serve GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL.
+serve GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL, GNA_WATCH_RENEW_BEFORE, GNA_WATCH_WARN_BEFORE.
 `
 
 func main() {
@@ -139,6 +144,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return app.sinkSet(ctx, rest, in, out)
 	case "gmail labels":
 		return app.gmailLabels(ctx, rest, out)
+	case "gmail pubsub":
+		return app.gmailPubSub(ctx, rest, in, out)
 	case "sink list":
 		return app.sinkList(ctx, out)
 	case "sink remove":
@@ -152,8 +159,12 @@ type app struct {
 	db     *store.Store
 	google *connector.Google
 	log    *slog.Logger
-	// gmailURL is Gmail's API endpoint; tests point it at a fake.
-	gmailURL string
+	// gmailURL and pubsubURL are API endpoints; tests point them at fakes.
+	gmailURL          string
+	pubsubURL         string
+	pubsubClient      func(context.Context, pubsub.Config) (*pubsub.Client, error)
+	now               func() time.Time
+	pauseWatchRenewal bool
 }
 
 func open(ctx context.Context) (*app, error) {
@@ -169,7 +180,7 @@ func open(ctx context.Context) (*app, error) {
 	db.OutageAfter = max(store.DefaultOutageAfter, 2*cfg.PollInterval)
 	hc := &http.Client{Timeout: 60 * time.Second}
 	return &app{cfg: cfg, db: db, google: &connector.Google{Store: db, HTTP: hc}, log: log,
-		gmailURL: "https://gmail.googleapis.com"}, nil
+		gmailURL: "https://gmail.googleapis.com", pubsubURL: "https://pubsub.googleapis.com"}, nil
 }
 
 func (a *app) gmailClient(account string) *gmail.Client {
@@ -199,7 +210,23 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 		Sources: sources,
 		Store:   a.db,
 		Sink:    huginn.FromStore(a.db, a.google.HTTP),
-		Log:     a.log,
+		PushActive: func(ctx context.Context, sub subscription.Subscription) (bool, error) {
+			if sub.Source != "gmail" {
+				return false, nil
+			}
+			return a.db.HasCredential(ctx, pubsub.CredentialName)
+		},
+		Log: a.log,
+	}
+	backoff := watch.Backoff{Base: a.cfg.BackoffBase, Max: a.cfg.BackoffMax}
+	keeper := &gmail.WatchKeeper{
+		Client:       a.gmailClient,
+		Store:        a.db,
+		RenewBefore:  a.watchRenewBefore(),
+		WarnBefore:   a.watchWarnBefore(),
+		Now:          a.clock,
+		Log:          a.log,
+		PauseRenewal: a.pauseWatchRenewal,
 	}
 	m := &watch.Manager{
 		FilterKeys: filterKeys(sources),
@@ -214,9 +241,32 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 		Store:   a.db,
 		Tick:    d.Tick,
 		Poll:    a.cfg.PollInterval,
-		Backoff: watch.Backoff{Base: a.cfg.BackoffBase, Max: a.cfg.BackoffMax},
+		Backoff: backoff,
 		Log:     a.log,
 	}
+	runner := &pubsub.Runner{
+		NewClient: a.pubsubClient,
+		BaseURL:   a.pubsubURL,
+		HTTP:      a.google.HTTP,
+		OnHint:    func(email string) int { return m.HintAccount("gmail", email) },
+		Backoff:   backoff.Delay,
+		Log:       a.log,
+	}
+	m.OnReload = func(ctx context.Context, p watch.Plan) {
+		var psCfg pubsub.Config
+		err := a.db.Credential(ctx, pubsub.CredentialName, &psCfg)
+		if errors.Is(err, store.ErrNotFound) {
+			runner.Reconcile(ctx, nil)
+			return
+		}
+		if err != nil {
+			a.log.Error("cannot load gmail pubsub config; fallback polling continues", "error", err)
+			return
+		}
+		runner.Reconcile(ctx, &psCfg)
+		keeper.Sync(ctx, psCfg.Topic, gmailWatchAccounts(p.Running()), p.PausedConnectorIDs())
+	}
+	m.OnStop = runner.Stop
 	return m, d
 }
 

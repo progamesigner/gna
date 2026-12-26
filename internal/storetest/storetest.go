@@ -141,3 +141,26 @@ func Backdate(t *testing.T, dsn string, subscriptionID int64, synced time.Time) 
 		t.Fatalf("backdated %d cursors", n)
 	}
 }
+
+// BackdateWatch moves a connector's stored Gmail watch expiration to expiresAt.
+func BackdateWatch(t *testing.T, dsn string, connectorID int64, expiresAt time.Time) {
+	t.Helper()
+	driver, query, value := "sqlite", `UPDATE gmail_watch SET expires_at = ? WHERE connector_id = ?`, any(expiresAt.UTC().Format("2006-01-02T15:04:05.000Z"))
+	if strings.HasPrefix(dsn, "postgres") {
+		driver, query, value = "pgx", `UPDATE gmail_watch SET expires_at = $1 WHERE connector_id = $2`, expiresAt
+	} else {
+		dsn = "file:" + dsn + "?_pragma=busy_timeout(5000)"
+	}
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	res, err := db.Exec(query, value, connectorID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("backdated %d watches", n)
+	}
+}

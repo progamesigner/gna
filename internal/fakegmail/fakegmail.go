@@ -42,6 +42,14 @@ type failure struct {
 	body   any
 }
 
+// WatchCall records one POST /gmail/v1/users/me/watch request received by the fake.
+type WatchCall struct {
+	TopicName           string
+	LabelIds            []string
+	LabelFilterBehavior string
+	At                  time.Time
+}
+
 type Server struct {
 	*httptest.Server
 	// RefreshToken is the only refresh token the token endpoint accepts, and the one it
@@ -56,17 +64,25 @@ type Server struct {
 	// Labels maps label ids to names; an id equal to its name is a system label.
 	Labels map[string]string
 
-	mu            sync.Mutex
-	historyID     int64
-	seq           int
-	messages      map[string]*message
-	history       []record
-	expiredBefore int64
-	pageSize      int
-	repeatPage    bool
-	failures      []failure
-	tokensIssued  int
-	expiredTokens map[string]bool
+	mu              sync.Mutex
+	historyID       int64
+	seq             int
+	messages        map[string]*message
+	history         []record
+	expiredBefore   int64
+	pageSize        int
+	repeatPage      bool
+	failures        []failure
+	tokensIssued    int
+	expiredTokens   map[string]bool
+	watchTTL        time.Duration
+	watchExpiration time.Time
+	watchStatus     int
+	watchCalls      []WatchCall
+	watchLabels     []string
+	watchExpiresAt  time.Time
+	pushPaused      bool
+	onChange        func(email string, historyID int64)
 }
 
 func New(t testing.TB) *Server {
@@ -80,6 +96,7 @@ func New(t testing.TB) *Server {
 		messages:      map[string]*message{},
 		pageSize:      2,
 		expiredTokens: map[string]bool{},
+		watchTTL:      7 * 24 * time.Hour,
 	}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.Close)
@@ -102,7 +119,6 @@ func (s *Server) Client() *gmail.Client {
 // date means now.
 func (s *Server) Add(thread string, labels []string, date time.Time) string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.seq++
 	id := fmt.Sprintf("m%06d", s.seq)
 	if date.IsZero() {
@@ -114,6 +130,11 @@ func (s *Server) Add(thread string, labels []string, date time.Time) string {
 	s.historyID++
 	s.messages[id] = &message{id: id, thread: thread, labels: slices.Clone(labels), date: date.UnixMilli()}
 	s.history = append(s.history, record{id: s.historyID, message: id})
+	notify, email, hid := s.pushLocked(labels)
+	s.mu.Unlock()
+	if notify != nil {
+		notify(email, hid)
+	}
 	return id
 }
 
@@ -133,13 +154,80 @@ func (s *Server) FailMessage(id string, status int) {
 
 func (s *Server) AddLabel(id, label string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.historyID++
 	m := s.messages[id]
 	if !slices.Contains(m.labels, label) {
 		m.labels = append(m.labels, label)
 	}
 	s.history = append(s.history, record{id: s.historyID, label: true, message: id, added: []string{label}})
+	notify, email, hid := s.pushLocked([]string{label})
+	s.mu.Unlock()
+	if notify != nil {
+		notify(email, hid)
+	}
+}
+
+// OnChange sets a callback invoked after Add or AddLabel when an unexpired watch covers
+// at least one of the changed labels and push is not paused.
+func (s *Server) OnChange(fn func(email string, historyID int64)) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
+}
+
+// PausePush stops or resumes OnChange notifications without cancelling the watch.
+func (s *Server) PausePush(paused bool) {
+	s.mu.Lock()
+	s.pushPaused = paused
+	s.mu.Unlock()
+}
+
+// SetWatchTTL sets the lifetime returned by users.watch (default 7 days).
+func (s *Server) SetWatchTTL(d time.Duration) {
+	s.mu.Lock()
+	s.watchTTL = d
+	s.watchExpiration = time.Time{}
+	s.mu.Unlock()
+}
+
+// SetWatchExpiration fixes the exact expiration timestamp returned by users.watch.
+func (s *Server) SetWatchExpiration(t time.Time) {
+	s.mu.Lock()
+	s.watchExpiration = t
+	s.mu.Unlock()
+}
+
+// FailWatch makes users.watch return status until status is 0.
+func (s *Server) FailWatch(status int) {
+	s.mu.Lock()
+	s.watchStatus = status
+	s.mu.Unlock()
+}
+
+// WatchCalls returns a copy of all users.watch calls received so far.
+func (s *Server) WatchCalls() []WatchCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.watchCalls)
+}
+
+func (s *Server) pushLocked(changedLabels []string) (func(string, int64), string, int64) {
+	if s.onChange == nil || s.pushPaused || s.watchExpiresAt.IsZero() || !s.watchExpiresAt.After(time.Now()) {
+		return nil, "", 0
+	}
+	if len(s.watchLabels) > 0 {
+		matched := false
+		for _, l := range changedLabels {
+			if slices.Contains(s.watchLabels, l) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, "", 0
+		}
+	}
+	return s.onChange, s.Email, s.historyID
 }
 
 // ExpireHistory makes every history id up to now too old, so history.list answers 404.
@@ -197,6 +285,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	switch path := r.URL.Path; {
 	case path == prefix+"/profile":
 		reply(w, 200, map[string]any{"historyId": strconv.FormatInt(s.historyID, 10)})
+	case path == prefix+"/watch" && r.Method == http.MethodPost:
+		s.watch(w, r)
+	case path == prefix+"/stop" && r.Method == http.MethodPost:
+		s.watchExpiresAt = time.Time{}
+		s.watchLabels = nil
+		w.WriteHeader(http.StatusNoContent)
 	case path == prefix+"/history":
 		s.listHistory(w, q.Get("startHistoryId"), q.Get("labelId"), q.Get("pageToken"))
 	case path == prefix+"/labels":
@@ -255,6 +349,39 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) userinfo(w http.ResponseWriter) {
 	reply(w, 200, map[string]any{"email": s.Email, "email_verified": true})
+}
+
+func (s *Server) watch(w http.ResponseWriter, r *http.Request) {
+	if s.watchStatus != 0 {
+		reply(w, s.watchStatus, map[string]any{"error": map[string]any{"code": s.watchStatus, "message": "watch failed"}})
+		return
+	}
+	var req struct {
+		TopicName           string   `json:"topicName"`
+		LabelIds            []string `json:"labelIds"`
+		LabelFilterBehavior string   `json:"labelFilterBehavior"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TopicName == "" {
+		reply(w, 400, map[string]any{"error": map[string]any{"code": 400, "message": "topicName required"}})
+		return
+	}
+	now := time.Now().UTC()
+	exp := s.watchExpiration
+	if exp.IsZero() {
+		exp = now.Add(s.watchTTL)
+	}
+	s.watchCalls = append(s.watchCalls, WatchCall{
+		TopicName:           req.TopicName,
+		LabelIds:            slices.Clone(req.LabelIds),
+		LabelFilterBehavior: req.LabelFilterBehavior,
+		At:                  now,
+	})
+	s.watchLabels = slices.Clone(req.LabelIds)
+	s.watchExpiresAt = exp
+	reply(w, 200, map[string]any{
+		"historyId":  strconv.FormatInt(s.historyID, 10),
+		"expiration": strconv.FormatInt(exp.UnixMilli(), 10),
+	})
 }
 
 func (s *Server) listHistory(w http.ResponseWriter, start, label, page string) {

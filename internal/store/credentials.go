@@ -53,6 +53,13 @@ func (s *Store) DeleteCredential(ctx context.Context, name string) error {
 	return err
 }
 
+// HasCredential reports whether a credential with name is stored, without decrypting it.
+func (s *Store) HasCredential(ctx context.Context, name string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM credential WHERE name = ?`), name).Scan(&n)
+	return n > 0, err
+}
+
 // Connector is one authorized account of one kind, e.g. a Gmail address. Its token is
 // stored encrypted and read only through ConnectorToken.
 type Connector struct {

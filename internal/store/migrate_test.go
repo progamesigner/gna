@@ -213,7 +213,8 @@ func TestUpgradeFromSchema1(t *testing.T) {
 			`INSERT INTO subscription_cursor (subscription_id, spec_hash, position, synced_at) VALUES (1, '`+hash+`', '1000', '`+synced+`')`,
 			`INSERT INTO event (subscription_id, trigger_name, account, object_id, item_ids, position, idempotency_key, status)
 				VALUES (1, 't', 'me@example.com', 't1', '["m1"]', '1000', '`+key+`', 'shadow')`,
-			`INSERT INTO reported_item (subscription_id, event_id, item_id) VALUES (1, 1, 'm1')`) {
+			`INSERT INTO reported_item (subscription_id, event_id, item_id) VALUES (1, 1, 'm1')`,
+			`INSERT INTO notice (kind, connector_id, detail, created_at) VALUES ('connector_revoked', 1, 'old notice', '`+synced+`')`) {
 			if strings.TrimSpace(stmt) == "" {
 				continue
 			}
@@ -251,5 +252,9 @@ func TestUpgradeFromSchema1(t *testing.T) {
 			t.Fatalf("outages = %+v", got)
 		}
 		wantOutage(t, got[0], last, last.Add(time.Hour), store.CauseNoPoll)
+		notices, err := db.Notices(ctx)
+		if err != nil || len(notices) != 1 || notices[0].Kind != store.NoticeConnectorRevoked || notices[0].Detail != "old notice" {
+			t.Fatalf("notices after upgrade = %+v, %v", notices, err)
+		}
 	})
 }

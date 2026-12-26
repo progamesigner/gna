@@ -328,6 +328,16 @@ const (
 // cursor in the same transaction. A replayed range of changes yields no second event.
 // Losses say what kept the old cursor from catching up, if anything did.
 func (s *Store) Record(ctx context.Context, sub subscription.Subscription, changes []Change, position string, at time.Time, status string, losses ...Loss) ([]Event, error) {
+	return s.record(ctx, sub, changes, position, at, status, false, losses...)
+}
+
+// RecordFallback is Record for a periodic fallback poll when push hints are enabled: any
+// newly recorded items are counted in reconcile_catchup inside the same transaction.
+func (s *Store) RecordFallback(ctx context.Context, sub subscription.Subscription, changes []Change, position string, at time.Time, status string, losses ...Loss) ([]Event, error) {
+	return s.record(ctx, sub, changes, position, at, status, true, losses...)
+}
+
+func (s *Store) record(ctx context.Context, sub subscription.Subscription, changes []Change, position string, at time.Time, status string, fallback bool, losses ...Loss) ([]Event, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -359,6 +369,13 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 				sub.ID, e.ID, id, s.ts(at)); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if fallback && items > 0 {
+		if _, err := s.exec(ctx, tx,
+			`INSERT INTO reconcile_catchup (subscription_id, items, recorded_at, created_at) VALUES (?, ?, ?, ?)`,
+			sub.ID, items, s.ts(at), s.ts(at)); err != nil {
+			return nil, err
 		}
 	}
 	if err := s.putCursor(ctx, tx, sub, position, at, losses, items); err != nil {
@@ -532,6 +549,9 @@ const (
 	NoticeSubscriptionPaused = "subscription_paused"
 	NoticeCursorExpired      = "cursor_expired"
 	NoticeConnectorRevoked   = "connector_revoked"
+	NoticeWatchExpiring      = "watch_expiring"
+	NoticeWatchExpired       = "watch_expired"
+	NoticeWatchFailed        = "watch_failed"
 )
 
 // Notice is something a person should hear about. It concerns one subscription, or one

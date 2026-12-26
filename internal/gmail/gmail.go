@@ -188,3 +188,39 @@ func (c *Client) Labels(ctx context.Context) ([]Label, error) {
 	}
 	return out, nil
 }
+
+// WatchResult is the mailbox watch position and expiry returned by Gmail's users.watch.
+type WatchResult struct {
+	HistoryID  string
+	Expiration time.Time
+}
+
+// Watch registers or renews a Gmail Pub/Sub watch on the mailbox for topic and labelIDs.
+func (c *Client) Watch(ctx context.Context, topic string, labelIDs []string) (WatchResult, error) {
+	req := &api.WatchRequest{TopicName: topic}
+	if len(labelIDs) > 0 {
+		req.LabelIds = labelIDs
+		req.LabelFilterBehavior = "include"
+	}
+	r, err := request(ctx, c, func(s *api.Service) (*api.WatchResponse, error) {
+		return s.Users.Watch("me", req).Context(ctx).Do()
+	})
+	if err != nil {
+		return WatchResult{}, err
+	}
+	if r.Expiration <= 0 {
+		return WatchResult{}, errors.New("gmail: watch response missing expiration")
+	}
+	return WatchResult{
+		HistoryID:  strconv.FormatUint(r.HistoryId, 10),
+		Expiration: time.UnixMilli(r.Expiration).UTC(),
+	}, nil
+}
+
+// StopWatch asks Gmail to stop sending push notifications for the mailbox.
+func (c *Client) StopWatch(ctx context.Context) error {
+	_, err := request(ctx, c, func(s *api.Service) (struct{}, error) {
+		return struct{}{}, s.Users.Stop("me").Context(ctx).Do()
+	})
+	return err
+}

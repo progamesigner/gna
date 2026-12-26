@@ -1,0 +1,379 @@
+// Package pubsub pulls Gmail watch notifications from a Google Cloud Pub/Sub pull
+// subscription and turns them into wake-up hints. Notifications are hints only: Gná
+// still reads Gmail history from its durable cursor and keeps periodic fallback polling.
+package pubsub
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
+	"google.golang.org/api/option"
+	api "google.golang.org/api/pubsub/v1"
+)
+
+// CredentialName is where `gna gmail pubsub set` stores encrypted Pub/Sub settings.
+const CredentialName = "gmail.pubsub"
+
+// Config holds the Pub/Sub topic, pull subscription and service account JSON key.
+type Config struct {
+	Topic           string `json:"topic"`
+	Subscription    string `json:"subscription"`
+	CredentialsJSON string `json:"credentials_json"`
+}
+
+func ValidateTopic(topic string) error {
+	return validateResource(topic, "topics", "topic")
+}
+
+func ValidateSubscription(sub string) error {
+	return validateResource(sub, "subscriptions", "subscription")
+}
+
+func validateResource(name, kind, label string) error {
+	parts := strings.Split(name, "/")
+	if len(parts) != 4 || parts[0] != "projects" || parts[2] != kind ||
+		!validSegment(parts[1]) || !validSegment(parts[3]) {
+		return fmt.Errorf("%s must be projects/<project>/%s/<name>", label, kind)
+	}
+	return nil
+}
+
+func validSegment(s string) bool {
+	if len(s) == 0 || len(s) > 255 || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-', r == '_', r == '.', r == '~', r == '+', r == '%':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateCredentials checks that raw is a Google Cloud service account JSON key with a
+// parseable private key, and returns its client_email.
+func ValidateCredentials(raw []byte) (string, error) {
+	var meta struct {
+		Type        string `json:"type"`
+		ClientEmail string `json:"client_email"`
+		PrivateKey  string `json:"private_key"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", errors.New("credentials must be valid JSON")
+	}
+	if meta.Type != "service_account" {
+		return "", errors.New("credentials must be a Google Cloud service_account JSON key")
+	}
+	if strings.TrimSpace(meta.ClientEmail) == "" || strings.TrimSpace(meta.PrivateKey) == "" {
+		return "", errors.New("service account JSON must include client_email and private_key")
+	}
+	if _, err := google.JWTConfigFromJSON(raw, api.PubsubScope); err != nil {
+		return "", fmt.Errorf("invalid service account credentials: %w", err)
+	}
+	block, _ := pem.Decode([]byte(meta.PrivateKey))
+	if block == nil {
+		return "", errors.New("service account private_key is not valid PEM")
+	}
+	if _, err := x509.ParsePKCS8PrivateKey(block.Bytes); err != nil {
+		if _, pkcs1Err := x509.ParsePKCS1PrivateKey(block.Bytes); pkcs1Err != nil {
+			return "", errors.New("service account private_key could not be parsed")
+		}
+	}
+	return meta.ClientEmail, nil
+}
+
+// Validate checks every field of c without returning any secret value.
+func Validate(c Config) error {
+	if err := ValidateTopic(c.Topic); err != nil {
+		return err
+	}
+	if err := ValidateSubscription(c.Subscription); err != nil {
+		return err
+	}
+	_, err := ValidateCredentials([]byte(c.CredentialsJSON))
+	return err
+}
+
+// ServiceAccountEmail returns the client_email from c's credentials JSON, or "".
+func ServiceAccountEmail(c Config) string {
+	var meta struct {
+		ClientEmail string `json:"client_email"`
+	}
+	if json.Unmarshal([]byte(c.CredentialsJSON), &meta) != nil {
+		return ""
+	}
+	return meta.ClientEmail
+}
+
+// Notification is the decoded payload Gmail publishes to Cloud Pub/Sub.
+type Notification struct {
+	EmailAddress string
+	HistoryID    string
+}
+
+// DecodeNotification decodes a base64-encoded Gmail Pub/Sub message payload.
+func DecodeNotification(encoded string) (Notification, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(encoded)
+		if err != nil {
+			return Notification{}, errors.New("invalid base64 payload")
+		}
+	}
+	var body struct {
+		EmailAddress string          `json:"emailAddress"`
+		HistoryID    json.RawMessage `json:"historyId"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return Notification{}, errors.New("invalid JSON payload")
+	}
+	email := strings.ToLower(strings.TrimSpace(body.EmailAddress))
+	if email == "" {
+		return Notification{}, errors.New("missing emailAddress")
+	}
+	hid := strings.Trim(strings.TrimSpace(string(body.HistoryID)), `"`)
+	return Notification{EmailAddress: email, HistoryID: hid}, nil
+}
+
+// Client pulls and acknowledges messages on a Pub/Sub subscription via the REST API.
+type Client struct {
+	BaseURL     string
+	HTTP        *http.Client
+	TokenSource oauth2.TokenSource
+	MaxMessages int64
+}
+
+// NewClient builds a Pub/Sub Client authenticated with cfg's service account key.
+func NewClient(ctx context.Context, cfg Config, baseURL string, hc *http.Client) (*Client, error) {
+	jwtCfg, err := google.JWTConfigFromJSON([]byte(cfg.CredentialsJSON), api.PubsubScope)
+	if err != nil {
+		return nil, err
+	}
+	tokCtx := ctx
+	if hc != nil {
+		tokCtx = context.WithValue(ctx, oauth2.HTTPClient, hc)
+	}
+	return &Client{
+		BaseURL:     baseURL,
+		HTTP:        hc,
+		TokenSource: jwtCfg.TokenSource(tokCtx),
+		MaxMessages: 100,
+	}, nil
+}
+
+func (c *Client) service(ctx context.Context) (*api.Service, error) {
+	var hc http.Client
+	if c.HTTP != nil {
+		hc = *c.HTTP
+	}
+	if c.TokenSource != nil {
+		hc.Transport = &oauth2.Transport{Base: hc.Transport, Source: c.TokenSource}
+	}
+	opts := []option.ClientOption{option.WithHTTPClient(&hc)}
+	if c.BaseURL != "" {
+		opts = append(opts, option.WithEndpoint(strings.TrimRight(c.BaseURL, "/")+"/"))
+	}
+	return api.NewService(ctx, opts...)
+}
+
+func (c *Client) Pull(ctx context.Context, subscription string) ([]*api.ReceivedMessage, error) {
+	svc, err := c.service(ctx)
+	if err != nil {
+		return nil, err
+	}
+	maxMsgs := c.MaxMessages
+	if maxMsgs <= 0 {
+		maxMsgs = 100
+	}
+	res, err := svc.Projects.Subscriptions.Pull(subscription, &api.PullRequest{MaxMessages: maxMsgs}).Context(ctx).Do()
+	if err != nil {
+		return nil, err
+	}
+	return res.ReceivedMessages, nil
+}
+
+func (c *Client) Acknowledge(ctx context.Context, subscription string, ackIDs []string) error {
+	if len(ackIDs) == 0 {
+		return nil
+	}
+	svc, err := c.service(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = svc.Projects.Subscriptions.Acknowledge(subscription, &api.AcknowledgeRequest{AckIds: ackIDs}).Context(ctx).Do()
+	return err
+}
+
+// Runner manages a background Pub/Sub pull loop that tracks configuration reloads.
+type Runner struct {
+	NewClient    func(ctx context.Context, cfg Config) (*Client, error)
+	BaseURL      string
+	HTTP         *http.Client
+	OnHint       func(email string) int
+	Backoff      func(failures int) time.Duration
+	MinEmptyWait time.Duration
+	Log          *slog.Logger
+
+	mu     sync.Mutex
+	active *activePull
+}
+
+type activePull struct {
+	cfg    Config
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (a *activePull) stop() {
+	a.cancel()
+	<-a.done
+}
+
+// Reconcile starts, restarts or stops the pull loop so it matches cfg (nil disables it).
+func (r *Runner) Reconcile(parent context.Context, cfg *Config) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cfg == nil {
+		if r.active != nil {
+			r.active.stop()
+			r.active = nil
+		}
+		return
+	}
+	if r.active != nil && r.active.cfg == *cfg {
+		return
+	}
+	if r.active != nil {
+		r.active.stop()
+		r.active = nil
+	}
+	ctx, cancel := context.WithCancel(parent)
+	ap := &activePull{cfg: *cfg, cancel: cancel, done: make(chan struct{})}
+	r.active = ap
+	go r.run(ctx, *cfg, ap.done)
+}
+
+// Stop halts any active pull loop and waits for it to exit.
+func (r *Runner) Stop() {
+	r.mu.Lock()
+	ap := r.active
+	r.active = nil
+	r.mu.Unlock()
+	if ap != nil {
+		ap.stop()
+	}
+}
+
+func (r *Runner) client(ctx context.Context, cfg Config) (*Client, error) {
+	if r.NewClient != nil {
+		return r.NewClient(ctx, cfg)
+	}
+	return NewClient(ctx, cfg, r.BaseURL, r.HTTP)
+}
+
+func (r *Runner) run(ctx context.Context, cfg Config, done chan struct{}) {
+	defer close(done)
+	client, err := r.client(ctx, cfg)
+	if err != nil {
+		r.Log.Error("cannot initialize pubsub client; fallback polling continues", "error", err)
+		return
+	}
+	minWait := r.MinEmptyWait
+	if minWait <= 0 {
+		minWait = 200 * time.Millisecond
+	}
+	failures := 0
+	for ctx.Err() == nil {
+		start := time.Now()
+		n, err := r.PullOnce(ctx, client, cfg.Subscription)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			failures++
+			delay := time.Second
+			if r.Backoff != nil {
+				delay = r.Backoff(failures)
+			}
+			r.Log.Warn("pubsub pull failed; fallback polling continues", "failures", failures, "retry_in", delay, "error", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			continue
+		}
+		failures = 0
+		if n == 0 {
+			if wait := minWait - time.Since(start); wait > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
+		}
+	}
+}
+
+// PullOnce fetches one batch of Pub/Sub messages, coalesces hints per account, and acks
+// every received message (including malformed ones so poison messages do not loop).
+func (r *Runner) PullOnce(ctx context.Context, client *Client, subscription string) (int, error) {
+	msgs, err := client.Pull(ctx, subscription)
+	if err != nil {
+		return 0, err
+	}
+	if len(msgs) == 0 {
+		return 0, nil
+	}
+	var ackIDs []string
+	seen := map[string]bool{}
+	var accounts []string
+	for _, rm := range msgs {
+		if rm.AckId != "" {
+			ackIDs = append(ackIDs, rm.AckId)
+		}
+		if rm.Message == nil {
+			r.Log.Warn("ignoring pubsub message without body")
+			continue
+		}
+		n, err := DecodeNotification(rm.Message.Data)
+		if err != nil {
+			r.Log.Warn("ignoring malformed pubsub message", "message_id", rm.Message.MessageId, "error", err)
+			continue
+		}
+		if !seen[n.EmailAddress] {
+			seen[n.EmailAddress] = true
+			accounts = append(accounts, n.EmailAddress)
+		}
+	}
+	hinted := 0
+	if r.OnHint != nil {
+		for _, email := range accounts {
+			if n := r.OnHint(email); n > 0 {
+				hinted += n
+			} else {
+				r.Log.Debug("ignoring pubsub hint for unmatched account")
+			}
+		}
+	}
+	if err := client.Acknowledge(ctx, subscription, ackIDs); err != nil && ctx.Err() == nil {
+		r.Log.Warn("pubsub acknowledge failed", "count", len(ackIDs), "error", err)
+	}
+	return hinted, nil
+}

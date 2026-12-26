@@ -23,8 +23,9 @@ tmpfs with a read-only root filesystem.
 ## Tests
 
 The tests never call Google or a real Huginn. `internal/fakegmail` is one
-account's mailbox in memory, with paged history that can expire, the OAuth
-token endpoint and injected failures. The fake Huginn is in
+account's mailbox in memory, with paged history that can expire, `users.watch`,
+the OAuth token endpoint and injected failures. `internal/fakepubsub` is an
+in-memory Pub/Sub pull and acknowledge server. The fake Huginn is in
 `internal/detector/huginn_test.go`.
 
 Tests that touch the database run on SQLite. They also run on PostgreSQL when
@@ -48,6 +49,7 @@ test that compares the two schemas. CI sets it, with PostgreSQL 18.
 | Sender, subject, automatic replies and odd headers | `internal/gmail/headers_test.go`, `internal/detector/details_test.go` |
 | Accounts and identities kept apart | `internal/detector/accounts_test.go`, `internal/store/store_test.go` |
 | Retries against Gmail and backoff after failed polls | `internal/detector/retry_test.go` |
+| Gmail watch registration, renewal, expiry warnings, Pub/Sub hints and fallback catch-ups | `internal/gmail/watch_test.go`, `internal/pubsub/pubsub_test.go`, `internal/detector/push_test.go`, `cmd/gna/pubsub_test.go` |
 | Starting, stopping and pausing subscriptions | `internal/watch/manager_test.go` |
 | Consent, grant checks and revoked tokens | `internal/connector/google_test.go`, `internal/oauth/oauth_test.go` |
 | Encryption of stored secrets | `internal/secret/secret_test.go`, `internal/store/store_test.go` |

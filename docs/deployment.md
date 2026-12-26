@@ -20,8 +20,10 @@ database and set with `gna` commands.
 | `GNA_POLL_INTERVAL` | `5m` | How often each subscription is polled. Above `5m` it also raises the [outage threshold](health.md#what-counts-as-an-outage) |
 | `GNA_RELOAD_INTERVAL` | `1m` | How often `serve` reads subscriptions and connectors again |
 | `GNA_RESYNC_SKEW` | `5m` | How far before the last successful poll a [resync](subscriptions.md#when-gmail-no-longer-has-the-history) still reports mail |
-| `GNA_BACKOFF_BASE` | `1s` | The wait after a first failed poll. It doubles with each further failure |
-| `GNA_BACKOFF_MAX` | `5m` | The longest wait between failed polls |
+| `GNA_BACKOFF_BASE` | `1s` | The wait after a first failed poll or pull. It doubles with each further failure |
+| `GNA_BACKOFF_MAX` | `5m` | The longest wait between failed polls or pulls |
+| `GNA_WATCH_RENEW_BEFORE` | `48h` | Renew a Gmail `watch` when this much time or less remains before expiry |
+| `GNA_WATCH_WARN_BEFORE` | `24h` | Warn before a Gmail `watch` expires. Must be shorter than `GNA_WATCH_RENEW_BEFORE` |
 
 The durations use Go's format, such as `30s` or `5m`, and must be positive.
 Gná adds up to a fifth to each wait after a failure so that subscriptions do
@@ -32,9 +34,9 @@ and a key.
 
 ## The secret key
 
-`GNA_SECRET_KEY` encrypts the OAuth client secret, the refresh tokens and the
-sink tokens. Keep it out of the database's backups and give it to every `gna`
-command that uses the database.
+`GNA_SECRET_KEY` encrypts the OAuth client secret, the refresh tokens, the
+sink tokens and the Gmail Pub/Sub service account key. Keep it out of the
+database's backups and give it to every `gna` command that uses the database.
 
 With a different key, commands that only list things still work, but anything
 that needs a token fails with `cannot decrypt … (wrong GNA_SECRET_KEY?)`. Gná

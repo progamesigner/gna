@@ -15,8 +15,8 @@ which means midnight UTC, or a time such as `2026-12-24T08:00:00+08:00`.
 ```
 2026-12-24T00:00:00Z to 2026-12-31T00:00:00Z
 
-SUBSCRIPTION      ACCOUNT         STATE  LAST SYNC             COVERED  GAPS  LONGEST
-personal:billing  me@example.com  ok     2026-12-30T23:58:10Z  99.20%   1     1h20m0s
+SUBSCRIPTION      ACCOUNT         STATE  LAST SYNC             COVERED  GAPS  LONGEST  FALLBACK
+personal:billing  me@example.com  ok     2026-12-30T23:58:10Z  99.20%   1     1h20m0s  0
 
 Gaps:
 SUBSCRIPTION      START                 END                   IN PERIOD  CAUSE    MAIL  DETAIL
@@ -108,3 +108,17 @@ Treat this as a lower bound. Even a count of zero leaves the number missed
 unknown. A page limit, a clock that went back or a label added to older mail
 can hide messages. One message can match several subscriptions, so adding
 their counts can count it more than once.
+
+## Fallback catch-ups and Gmail watches
+
+`FALLBACK` counts distinct newly recorded messages that periodic fallback
+polling caught during the period while Gmail Pub/Sub push hints were
+configured. Messages found by a push hint count as 0, and polling-only setups
+always show 0. Replayed history ranges and dry runs add nothing.
+
+When any Gmail watch is on record for the selected identity, `gna health` also
+prints a `Watches:` table with each connector's state (`ok`, `expiring`,
+`expired` or `failed`), expiration time, last renewal time and last renewal
+error. Like outages, the watch state is computed from the stored expiration
+time and `GNA_WATCH_WARN_BEFORE`, so it stays current even while `serve` is
+stopped.

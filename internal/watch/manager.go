@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,7 +29,11 @@ type Manager struct {
 	// cannot tell, so nothing stops or starts.
 	Check func(context.Context, subscription.Subscription) error
 	// Cause names the outage cause behind an error, or "" for none in particular.
-	Cause   func(error) string
+	Cause func(error) string
+	// OnReload runs after each successful reload, outside the manager's lock.
+	OnReload func(context.Context, Plan)
+	// OnStop runs when StopAll finishes, outside the manager's lock.
+	OnStop  func()
 	Store   *store.Store
 	Tick    TickFunc
 	Poll    time.Duration
@@ -71,6 +77,21 @@ func (m *Manager) Hint(identity, slug string) bool {
 	return false
 }
 
+// HintAccount wakes every running worker watching source for account (case-insensitive)
+// and returns how many workers were hinted.
+func (m *Manager) HintAccount(source, account string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, r := range m.running {
+		if r.worker != nil && r.sub.Source == source && strings.EqualFold(r.sub.Account, account) {
+			r.worker.Hint()
+			n++
+		}
+	}
+	return n
+}
+
 func (m *Manager) Worker(identity, slug string) *Worker {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -89,24 +110,29 @@ func (r *running) stop() {
 
 func (m *Manager) StopAll() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for id, r := range m.running {
 		r.stop()
 		delete(m.running, id)
+	}
+	onStop := m.OnStop
+	m.mu.Unlock()
+	if onStop != nil {
+		onStop()
 	}
 }
 
 // Reload reads the active subscriptions once and returns the keys of the running ones.
 func (m *Manager) Reload(ctx context.Context) []string {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.running == nil {
 		m.running = map[string]*running{}
 	}
 	p, err := m.Plan(ctx)
 	if err != nil {
 		m.Log.Error("cannot read subscriptions; workers keep running", "error", err)
-		return sortedKeys(m.running)
+		keys := sortedKeys(m.running)
+		m.mu.Unlock()
+		return keys
 	}
 	// Report each pause once, until it changes or goes away.
 	for _, key := range sortedKeys(p.paused) {
@@ -132,7 +158,13 @@ func (m *Manager) Reload(ctx context.Context) []string {
 		}
 		m.running[key] = &running{sub: sub, worker: StartWorker(sub, m.Tick, m.Poll, m.Backoff, m.Log)}
 	}
-	return sortedKeys(m.running)
+	keys := sortedKeys(m.running)
+	onReload := m.OnReload
+	m.mu.Unlock()
+	if onReload != nil {
+		onReload(ctx, p)
+	}
+	return keys
 }
 
 // Plan is what one reload would run, and why the rest would not.
@@ -141,6 +173,8 @@ type Plan struct {
 	paused map[string]store.Notice
 	// stopped holds the error behind each pause.
 	stopped map[string]error
+	// pausedConnectors tracks connector ids referenced by paused subscriptions.
+	pausedConnectors map[int64]bool
 }
 
 // Running lists the subscriptions that would run, by key.
@@ -155,6 +189,9 @@ func (p Plan) Running() []subscription.Subscription {
 // Paused maps the key of each active subscription that cannot run to its notice.
 func (p Plan) Paused() map[string]store.Notice { return p.paused }
 
+// PausedConnectorIDs returns a copy of connector ids that have paused subscriptions.
+func (p Plan) PausedConnectorIDs() map[int64]bool { return maps.Clone(p.pausedConnectors) }
+
 // Plan reads the active subscriptions and checks each one, starting nothing and
 // recording nothing.
 func (m *Manager) Plan(ctx context.Context) (Plan, error) {
@@ -162,12 +199,18 @@ func (m *Manager) Plan(ctx context.Context) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	p := Plan{wanted: map[string]subscription.Subscription{}, paused: map[string]store.Notice{}, stopped: map[string]error{}}
+	p := Plan{
+		wanted:           map[string]subscription.Subscription{},
+		paused:           map[string]store.Notice{},
+		stopped:          map[string]error{},
+		pausedConnectors: map[int64]bool{},
+	}
 	for _, r := range records {
 		key := r.Identity + ":" + r.Slug
 		pause := func(err error) {
 			p.paused[key] = store.Notice{Kind: store.NoticeSubscriptionPaused, SubscriptionID: r.ID, Detail: err.Error()}
 			p.stopped[key] = err
+			p.pausedConnectors[r.ConnectorID] = true
 		}
 		filterKey, err := subscription.FilterKey(m.FilterKeys, r.Source)
 		if err != nil {
