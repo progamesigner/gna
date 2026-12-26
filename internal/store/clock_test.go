@@ -47,6 +47,9 @@ func TestALossIsRecordedWhenTheClockDidNotAdvance(t *testing.T) {
 			}
 			for _, cause := range []string{store.CauseCursorExpired, store.CauseChanged} {
 				i := slices.IndexFunc(got, func(o store.Outage) bool { return slices.Contains(o.Causes, cause) })
+				if i >= 0 && (got[i].RecoveredItems != nil) != (cause == store.CauseCursorExpired) {
+					t.Fatalf("unexpected measurement for %s", cause)
+				}
 				if i < 0 || got[i].Recovered != store.RecoveredNone || got[i].EndedAt.After(now) {
 					t.Fatalf("step %v: no %s in %+v", step, cause, got)
 				}

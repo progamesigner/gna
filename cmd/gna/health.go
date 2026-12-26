@@ -213,8 +213,12 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 			if !g.EndedAt.IsZero() {
 				end = g.EndedAt.UTC().Format(time.RFC3339)
 			}
+			mail := mailState(g.Outage)
+			if g.RecoveredItems != nil {
+				mail += fmt.Sprintf(", recovered items: %d, missed: unknown", *g.RecoveredItems)
+			}
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.name, g.StartedAt.UTC().Format(time.RFC3339), end,
-				g.within.Round(time.Second), strings.Join(g.Causes, ","), mailState(g.Outage), oneLine(g.Detail))
+				g.within.Round(time.Second), strings.Join(g.Causes, ","), mail, oneLine(g.Detail))
 		}
 	}
 	return w.Flush()

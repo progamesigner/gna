@@ -57,6 +57,8 @@ type Outage struct {
 	Detail string
 	// Recovered is what the sync that ended it caught up on; empty while it lasts.
 	Recovered string
+	// RecoveredItems counts newly recorded items in an expired-history scan, when measured.
+	RecoveredItems *int
 }
 
 // Loss is why a sync could not continue from the old cursor, and what it recovered anyway.
@@ -149,7 +151,7 @@ func (s *Store) Outages(ctx context.Context, subscriptionID int64, from, to time
 }
 
 func (s *Store) outages(ctx context.Context, db querier, where string, args ...any) ([]Outage, error) {
-	rows, err := db.QueryContext(ctx, s.q(`SELECT id, started_at, ended_at, causes, detail, COALESCE(recovered, '')
+	rows, err := db.QueryContext(ctx, s.q(`SELECT id, started_at, ended_at, causes, detail, COALESCE(recovered, ''), recovered_items
 		FROM sync_outage WHERE `+where+` ORDER BY started_at, id`), args...)
 	if err != nil {
 		return nil, err
@@ -160,7 +162,7 @@ func (s *Store) outages(ctx context.Context, db querier, where string, args ...a
 		var o Outage
 		var started, ended stamp
 		var causes jsonText
-		if err := rows.Scan(&o.ID, &started, &ended, &causes, &o.Detail, &o.Recovered); err != nil {
+		if err := rows.Scan(&o.ID, &started, &ended, &causes, &o.Detail, &o.Recovered, &o.RecoveredItems); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(causes, &o.Causes); err != nil {
@@ -191,14 +193,14 @@ func (s *Store) saveOutage(ctx context.Context, tx *sql.Tx, subscriptionID int64
 	if detail := []rune(o.Detail); len(detail) > 500 {
 		o.Detail = string(detail[:500])
 	}
-	args := []any{string(causes), o.Detail, s.nullTS(o.EndedAt), nullText(o.Recovered), s.ts(now), s.ts(o.StartedAt)}
+	args := []any{string(causes), o.Detail, s.nullTS(o.EndedAt), nullText(o.Recovered), o.RecoveredItems, s.ts(now), s.ts(o.StartedAt)}
 	if o.ID != 0 {
-		_, err := s.exec(ctx, tx, `UPDATE sync_outage SET causes = ?, detail = ?, ended_at = ?, recovered = ?, updated_at = ?, started_at = ? WHERE id = ?`,
+		_, err := s.exec(ctx, tx, `UPDATE sync_outage SET causes = ?, detail = ?, ended_at = ?, recovered = ?, recovered_items = ?, updated_at = ?, started_at = ? WHERE id = ?`,
 			append(args, o.ID)...)
 		return err
 	}
-	_, err := s.exec(ctx, tx, `INSERT INTO sync_outage (causes, detail, ended_at, recovered, updated_at, started_at, created_at, subscription_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, append(args, s.ts(now), subscriptionID)...)
+	_, err := s.exec(ctx, tx, `INSERT INTO sync_outage (causes, detail, ended_at, recovered, recovered_items, updated_at, started_at, created_at, subscription_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, s.ts(now), subscriptionID)...)
 	return err
 }
 
@@ -258,7 +260,7 @@ func (s *Store) Stall(ctx context.Context, subscriptionID int64, cause, detail s
 // endOutage ends the open outage, or records the gap since prev that nothing noticed. A
 // gap below the threshold counts only when changes in it can be lost, and then it counts
 // even if the clock did not move.
-func (s *Store) endOutage(ctx context.Context, tx *sql.Tx, sub subscription.Subscription, prev *Cursor, at time.Time, losses []Loss) error {
+func (s *Store) endOutage(ctx context.Context, tx *sql.Tx, sub subscription.Subscription, prev *Cursor, at time.Time, losses []Loss, items int) error {
 	if prev != nil && !prev.Matches(sub) {
 		losses = append(losses, Loss{CauseChanged, RecoveredNone})
 	}
@@ -279,6 +281,9 @@ func (s *Store) endOutage(ctx context.Context, tx *sql.Tx, sub subscription.Subs
 		}
 		for _, l := range losses {
 			o.addCause(l.Cause)
+			if l.Cause == CauseCursorExpired {
+				o.RecoveredItems = &items
+			}
 			if o.Recovered != RecoveredNone {
 				o.Recovered = l.Recovered
 			}

@@ -91,8 +91,20 @@ the first one began it.
 |---|---|
 | `late` | Gná continued from the cursor. Every change in the gap was read, only later |
 | `new mail late, labels on older mail may be missing` | A resync found the mail that arrived in the gap and still had the label. It cannot find older mail that got the label in the gap |
-| `may be missing` | Nothing was caught up on, or the resync stopped before the end |
+| `may be missing` | Gná could not catch up fully. A resync may still have found some mail |
 | `not known yet` | The gap is still open |
 
 If you use a label of your own to check what Gná reports, a gap with either
 `missing` value can hide a message that you labelled during it.
+
+After a resync, `MAIL` also shows, for example, `recovered items: 2, missed: unknown`.
+Gná counts the distinct message IDs it first recorded for this subscription
+during that scan. Two messages in one thread count twice even when they make
+one event. Repeated pages and messages already recorded count nothing.
+The count covers the whole scan even if only part of the gap falls in the
+period. Older records without a measurement show no count.
+
+Treat this as a lower bound. Even a count of zero leaves the number missed
+unknown. A page limit, a clock that went back or a label added to older mail
+can hide messages. One message can match several subscriptions, so adding
+their counts can count it more than once.

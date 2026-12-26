@@ -209,7 +209,7 @@ func (s *Store) cursor(ctx context.Context, db querier, subscriptionID int64) (*
 // putCursor returns ErrConflict when sub is no longer active or changed since it was read,
 // so a worker that has not been reloaded yet cannot bring a cleared cursor back. It also
 // ends the outage this sync ends; losses are what kept the old cursor from catching up.
-func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subscription, position string, at time.Time, losses []Loss) error {
+func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subscription, position string, at time.Time, losses []Loss, items int) error {
 	if err := s.lockSubscription(ctx, tx, sub.ID); err != nil {
 		return err
 	}
@@ -230,7 +230,7 @@ func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subs
 	if err != nil {
 		return err
 	}
-	return s.endOutage(ctx, tx, sub, prev, at, losses)
+	return s.endOutage(ctx, tx, sub, prev, at, losses, items)
 }
 
 func (s *Store) PutCursor(ctx context.Context, sub subscription.Subscription, position string, at time.Time) error {
@@ -239,7 +239,7 @@ func (s *Store) PutCursor(ctx context.Context, sub subscription.Subscription, po
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.putCursor(ctx, tx, sub, position, at, nil); err != nil {
+	if err := s.putCursor(ctx, tx, sub, position, at, nil, 0); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -338,9 +338,11 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 	if err != nil {
 		return nil, err
 	}
+	items := 0
 	for i := range events {
 		e := &events[i]
 		ids := e.ItemIDs
+		items += len(ids)
 		raw, _ := json.Marshal(ids)
 		if err := tx.QueryRowContext(ctx, s.q(`
 			INSERT INTO event (subscription_id, trigger_name, account, object_id, item_ids, position,
@@ -359,7 +361,7 @@ func (s *Store) Record(ctx context.Context, sub subscription.Subscription, chang
 			}
 		}
 	}
-	if err := s.putCursor(ctx, tx, sub, position, at, losses); err != nil {
+	if err := s.putCursor(ctx, tx, sub, position, at, losses, items); err != nil {
 		return nil, err
 	}
 	return events, tx.Commit()

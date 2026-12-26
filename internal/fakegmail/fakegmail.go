@@ -63,6 +63,7 @@ type Server struct {
 	history       []record
 	expiredBefore int64
 	pageSize      int
+	repeatPage    bool
 	failures      []failure
 	tokensIssued  int
 	expiredTokens map[string]bool
@@ -290,6 +291,13 @@ func (s *Server) listHistory(w http.ResponseWriter, start, label, page string) {
 	reply(w, 200, body)
 }
 
+// RepeatFirstPage makes messages.list return its first page twice on each scan.
+func (s *Server) RepeatFirstPage() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.repeatPage = true
+}
+
 func (s *Server) listMessages(w http.ResponseWriter, label, page string) {
 	var all []*message
 	for _, m := range s.messages {
@@ -304,7 +312,9 @@ func (s *Server) listMessages(w http.ResponseWriter, label, page string) {
 		out = append(out, map[string]any{"id": m.id, "threadId": m.thread})
 	}
 	body := map[string]any{"messages": out}
-	if offset+s.pageSize < len(all) {
+	if s.repeatPage && page == "" {
+		body["nextPageToken"] = "0"
+	} else if offset+s.pageSize < len(all) {
 		body["nextPageToken"] = strconv.Itoa(offset + s.pageSize)
 	}
 	reply(w, 200, body)

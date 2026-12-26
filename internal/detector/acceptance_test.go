@@ -423,6 +423,10 @@ func TestResyncBeyondTheLimitLeavesANotice(t *testing.T) {
 			e.gmail.Add("", []string{label}, time.Time{})
 		}
 		e.tick(events(20))
+		gaps, err := e.db.Outages(e.ctx, e.sub.ID, time.Time{}, time.Now().Add(time.Minute))
+		if err != nil || len(gaps) != 1 || gaps[0].Recovered != store.RecoveredNone || gaps[0].RecoveredItems == nil || *gaps[0].RecoveredItems != 20 {
+			t.Fatalf("truncated scan = %+v, %v", gaps, err)
+		}
 		notices, _ := e.db.Notices(e.ctx)
 		if !slices.ContainsFunc(notices, func(n store.Notice) bool { return strings.Contains(n.Detail, "older mail may be missing") }) {
 			t.Fatalf("5 messages were dropped; notices = %+v", notices)
@@ -459,6 +463,72 @@ func TestExpiredCursorResyncsOnce(t *testing.T) {
 		e.tick(events(1))
 		if got := e.messageIDs(); got[len(got)-1] != later || len(got) != 5 {
 			t.Fatalf("reported %v", got)
+		}
+	})
+}
+
+func TestResyncCountsNewItemsOnce(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		e.tick(baseline)
+		before, err := e.db.Cursor(e.ctx, e.sub.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.gmail.ExpireHistory()
+		a := e.gmail.Add("same", []string{label}, time.Time{})
+		b := e.gmail.Add("same", []string{label}, time.Time{})
+		e.gmail.RepeatFirstPage()
+		position, err := e.gmail.Client().Profile(e.ctx)
+		if err != nil || position == before.Position {
+			t.Fatalf("profile = %s, %v", position, err)
+		}
+		check := func(position string, counts ...int) {
+			t.Helper()
+			h, err := e.db.Health(e.ctx, e.sub.Identity, time.Time{})
+			if err != nil || len(h) != 1 || h[0].Cursor == nil || h[0].Cursor.Position != position || len(h[0].Outages) != len(counts) {
+				t.Fatalf("health = %+v, %v", h, err)
+			}
+			for i, want := range counts {
+				o := h[0].Outages[i]
+				if o.RecoveredItems == nil || *o.RecoveredItems != want {
+					t.Fatalf("outage %d = %+v, want %d new items", i, o, want)
+				}
+			}
+		}
+		if p, err := e.d.DryRun(e.ctx, e.sub); err != nil || len(p.Events) != 1 {
+			t.Fatalf("preview = %+v, %v", p, err)
+		}
+		check(before.Position)
+		stale := e.sub
+		stale.Version++
+		if _, err := e.d.Tick(e.ctx, stale); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("stale tick = %v", err)
+		}
+		check(before.Position)
+		if len(e.events()) != 0 {
+			t.Fatal("uncommitted events")
+		}
+		e.tick(events(1))
+		check(position, 2)
+		if err := e.db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		e.open()
+		sink := newFakeHuginn(t)
+		e.useHuginn(sink)
+		e.tick(events(0))
+		check(position, 2)
+		if err := e.db.PutCursor(e.ctx, e.sub, before.Position, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		e.tick(events(0))
+		check(position, 2, 0)
+		if len(sink.requests()) != 0 {
+			t.Fatal("replay sent Shadow mail")
+		}
+		if got := e.events(); len(got) != 1 || got[0].Status != store.StatusShadow || !slices.Equal(got[0].ItemIDs, []string{a, b}) {
+			t.Fatalf("events = %+v", got)
 		}
 	})
 }

@@ -142,7 +142,7 @@ func TestAnExpiredCursorIsOneClosedOutage(t *testing.T) {
 			s.reload()
 		}
 		h.outage(false, store.CauseCursorExpired)
-		if out := h.health(); !strings.Contains(out, "new mail late, labels on older mail may be missing") {
+		if out := h.health(); !strings.Contains(out, "new mail late, labels on older mail may be missing, recovered items: 0, missed: unknown") {
 			t.Fatalf("health = %s", out)
 		}
 	})
@@ -157,14 +157,31 @@ func TestAFailingResyncIsAnExpiredCursor(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.gmail.ExpireHistory()
-		h.gmail.FailMessage(h.gmail.Add("t", []string{"Label_billing"}, time.Time{}), 400)
+		id := h.gmail.Add("t", []string{"Label_billing"}, time.Time{})
+		h.gmail.FailMessage(id, 400)
 		h.gmail.ExpireHistory()
 		if err := s.tick(); err == nil {
 			t.Fatal("resync did not fail")
 		}
 		h.lastSync(11 * time.Minute)
 		s.reload()
-		h.outage(true, store.CauseCursorExpired)
+		if h.outage(true, store.CauseCursorExpired).RecoveredItems != nil {
+			t.Fatal("failed scan recorded a count")
+		}
+		h.gmail.FailMessage(id, 0)
+		h.gmail.Add("t", []string{"Label_billing"}, time.Time{})
+		if err := s.tick(); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if out := h.health("--identity", "personal"); !strings.Contains(out, "recovered items: 2, missed: unknown") {
+				t.Fatalf("health = %s", out)
+			}
+		}
+		if out := h.health("--identity", "other"); strings.Contains(out, "recovered items") {
+			t.Fatalf("other identity = %s", out)
+		}
+		h.outage(false, store.CauseCursorExpired)
 	})
 }
 
