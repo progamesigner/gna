@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -113,7 +114,9 @@ func (s *Store) GmailWatches(ctx context.Context, identity string) ([]GmailWatch
 	return out, rows.Err()
 }
 
-// SaveGmailWatch records a successful users.watch registration or renewal.
+// SaveGmailWatch records a successful users.watch registration or renewal. If the
+// connector's previous watch had already expired without a watch_expired notice, it
+// records that notice in the same transaction before replacing the expiration.
 func (s *Store) SaveGmailWatch(ctx context.Context, connectorID int64, topic string, labelIDs []string, historyID string, expiresAt, now time.Time, clearNotices bool) error {
 	if labelIDs == nil {
 		labelIDs = []string{}
@@ -121,8 +124,38 @@ func (s *Store) SaveGmailWatch(ctx context.Context, connectorID int64, topic str
 	labelsJSON, _ := json.Marshal(labelIDs)
 	ts := s.ts(now)
 	exp := s.ts(expiresAt)
-	if clearNotices {
-		_, err := s.exec(ctx, s.db, `
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	query := `SELECT expires_at, last_error, expired_notified_at FROM gmail_watch WHERE connector_id = ?`
+	if s.postgres {
+		query += ` FOR UPDATE`
+	}
+	var prevExpires, prevExpiredNotified stamp
+	var prevLastError string
+	var expiredNotice *Notice
+	err = tx.QueryRowContext(ctx, s.q(query), connectorID).Scan(&prevExpires, &prevLastError, &prevExpiredNotified)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && !prevExpires.IsZero() && !prevExpires.After(now) && prevExpiredNotified.IsZero() {
+		detail := fmt.Sprintf("Gmail watch expired at %s before renewal; fallback polling continued", prevExpires.UTC().Format(time.RFC3339))
+		if prevLastError != "" {
+			detail += " (last error: " + prevLastError + ")"
+		}
+		expiredNotice = &Notice{Kind: NoticeWatchExpired, ConnectorID: connectorID, Detail: detail}
+		if err := s.insertNotice(ctx, tx, *expiredNotice, now); err != nil {
+			return err
+		}
+	}
+
+	switch {
+	case clearNotices:
+		_, err = s.exec(ctx, tx, `
 			INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
 				last_error, last_error_at, warned_at, expired_notified_at, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, '', NULL, NULL, NULL, ?, ?)
@@ -132,18 +165,41 @@ func (s *Store) SaveGmailWatch(ctx context.Context, connectorID int64, topic str
 				last_error = '', last_error_at = NULL, warned_at = NULL, expired_notified_at = NULL,
 				updated_at = excluded.updated_at`,
 			connectorID, topic, string(labelsJSON), historyID, exp, ts, ts, ts)
+	case expiredNotice != nil && !expiresAt.After(now):
+		// Keep the newly recorded watch_expired marker when the returned expiration is already past.
+		_, err = s.exec(ctx, tx, `
+			INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
+				last_error, last_error_at, warned_at, expired_notified_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?)
+			ON CONFLICT (connector_id) DO UPDATE SET
+				topic = excluded.topic, label_ids = excluded.label_ids, history_id = excluded.history_id,
+				expires_at = excluded.expires_at, renewed_at = excluded.renewed_at,
+				last_error = '', last_error_at = NULL,
+				warned_at = COALESCE(gmail_watch.warned_at, excluded.warned_at),
+				expired_notified_at = COALESCE(gmail_watch.expired_notified_at, excluded.expired_notified_at),
+				updated_at = excluded.updated_at`,
+			connectorID, topic, string(labelsJSON), historyID, exp, ts, ts, ts, ts, ts)
+	default:
+		_, err = s.exec(ctx, tx, `
+			INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
+				last_error, last_error_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, '', NULL, ?, ?)
+			ON CONFLICT (connector_id) DO UPDATE SET
+				topic = excluded.topic, label_ids = excluded.label_ids, history_id = excluded.history_id,
+				expires_at = excluded.expires_at, renewed_at = excluded.renewed_at,
+				last_error = '', last_error_at = NULL, updated_at = excluded.updated_at`,
+			connectorID, topic, string(labelsJSON), historyID, exp, ts, ts, ts)
+	}
+	if err != nil {
 		return err
 	}
-	_, err := s.exec(ctx, s.db, `
-		INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
-			last_error, last_error_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, '', NULL, ?, ?)
-		ON CONFLICT (connector_id) DO UPDATE SET
-			topic = excluded.topic, label_ids = excluded.label_ids, history_id = excluded.history_id,
-			expires_at = excluded.expires_at, renewed_at = excluded.renewed_at,
-			last_error = '', last_error_at = NULL, updated_at = excluded.updated_at`,
-		connectorID, topic, string(labelsJSON), historyID, exp, ts, ts, ts)
-	return err
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if expiredNotice != nil {
+		s.logNotice(*expiredNotice)
+	}
+	return nil
 }
 
 // RecordGmailWatchError stores the latest watch registration or renewal failure without
@@ -165,23 +221,61 @@ func (s *Store) RecordGmailWatchError(ctx context.Context, connectorID int64, to
 	return err
 }
 
-// MarkGmailWatchWarned records that a pre-expiry warning notice was written for the watch.
-func (s *Store) MarkGmailWatchWarned(ctx context.Context, connectorID int64, at time.Time) error {
-	ts := s.ts(at)
-	_, err := s.exec(ctx, s.db, `
-		UPDATE gmail_watch SET warned_at = COALESCE(warned_at, ?), updated_at = ?
-		WHERE connector_id = ?`, ts, ts, connectorID)
-	return err
-}
+// NotifyGmailWatch marks the watch's alert column and inserts the matching notice in one
+// transaction, only if the watch still has expectedExpiresAt and has not yet been notified
+// for that stage. It returns true when a notice was recorded.
+func (s *Store) NotifyGmailWatch(ctx context.Context, connectorID int64, expectedExpiresAt time.Time, kind, detail string, at time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
 
-// MarkGmailWatchExpiredNotified records that an expiry or registration-failure notice was written.
-func (s *Store) MarkGmailWatchExpiredNotified(ctx context.Context, connectorID int64, at time.Time) error {
 	ts := s.ts(at)
-	_, err := s.exec(ctx, s.db, `
-		UPDATE gmail_watch SET expired_notified_at = COALESCE(expired_notified_at, ?),
-			warned_at = COALESCE(warned_at, ?), updated_at = ?
-		WHERE connector_id = ?`, ts, ts, ts, connectorID)
-	return err
+	var updated int64
+	switch kind {
+	case NoticeWatchExpiring:
+		if expectedExpiresAt.IsZero() {
+			return false, errors.New("store: watch_expiring requires non-zero expected expiration")
+		}
+		updated, err = s.exec(ctx, tx, `
+			UPDATE gmail_watch SET warned_at = ?, updated_at = ?
+			WHERE connector_id = ? AND expires_at = ? AND warned_at IS NULL AND expired_notified_at IS NULL`,
+			ts, ts, connectorID, s.ts(expectedExpiresAt))
+	case NoticeWatchExpired:
+		if expectedExpiresAt.IsZero() {
+			return false, errors.New("store: watch_expired requires non-zero expected expiration")
+		}
+		updated, err = s.exec(ctx, tx, `
+			UPDATE gmail_watch SET expired_notified_at = ?, warned_at = COALESCE(warned_at, ?), updated_at = ?
+			WHERE connector_id = ? AND expires_at = ? AND expired_notified_at IS NULL`,
+			ts, ts, ts, connectorID, s.ts(expectedExpiresAt))
+	case NoticeWatchFailed:
+		if !expectedExpiresAt.IsZero() {
+			return false, errors.New("store: watch_failed requires zero expected expiration")
+		}
+		updated, err = s.exec(ctx, tx, `
+			UPDATE gmail_watch SET expired_notified_at = ?, warned_at = COALESCE(warned_at, ?), updated_at = ?
+			WHERE connector_id = ? AND expires_at IS NULL AND expired_notified_at IS NULL`,
+			ts, ts, ts, connectorID)
+	default:
+		return false, fmt.Errorf("store: unsupported watch notice kind %q", kind)
+	}
+	if err != nil {
+		return false, err
+	}
+	if updated == 0 {
+		return false, nil
+	}
+	n := Notice{Kind: kind, ConnectorID: connectorID, Detail: detail}
+	if err := s.insertNotice(ctx, tx, n, at); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.logNotice(n)
+	return true, nil
 }
 
 // DeleteGmailWatch removes the stored watch row for connectorID.

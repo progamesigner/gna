@@ -145,53 +145,41 @@ func (k *WatchKeeper) syncOne(ctx context.Context, topic string, a WatchAccount,
 }
 
 func (k *WatchKeeper) checkExpiry(ctx context.Context, w *store.GmailWatch, now time.Time) {
+	var kind, detail string
 	switch w.State(now, k.WarnBefore) {
 	case store.WatchFailed:
 		if !w.ExpiredNotifiedAt.IsZero() {
 			return
 		}
-		detail := "Gmail watch registration failed; fallback polling continues"
+		kind = store.NoticeWatchFailed
+		detail = "Gmail watch registration failed; fallback polling continues"
 		if w.LastError != "" {
 			detail += ": " + w.LastError
-		}
-		if err := k.Store.Notice(ctx, store.Notice{Kind: store.NoticeWatchFailed, ConnectorID: w.ConnectorID, Detail: detail}); err != nil {
-			k.Log.Error("cannot record watch_failed notice", "connector", w.Ref(), "error", err)
-			return
-		}
-		if err := k.Store.MarkGmailWatchExpiredNotified(ctx, w.ConnectorID, now); err != nil {
-			k.Log.Error("cannot mark watch_failed notified", "connector", w.Ref(), "error", err)
 		}
 	case store.WatchExpired:
 		if !w.ExpiredNotifiedAt.IsZero() {
 			return
 		}
-		detail := fmt.Sprintf("Gmail watch expired at %s; fallback polling continues", w.ExpiresAt.UTC().Format(time.RFC3339))
+		kind = store.NoticeWatchExpired
+		detail = fmt.Sprintf("Gmail watch expired at %s; fallback polling continues", w.ExpiresAt.UTC().Format(time.RFC3339))
 		if w.LastError != "" {
 			detail += " (last error: " + w.LastError + ")"
-		}
-		if err := k.Store.Notice(ctx, store.Notice{Kind: store.NoticeWatchExpired, ConnectorID: w.ConnectorID, Detail: detail}); err != nil {
-			k.Log.Error("cannot record watch_expired notice", "connector", w.Ref(), "error", err)
-			return
-		}
-		if err := k.Store.MarkGmailWatchExpiredNotified(ctx, w.ConnectorID, now); err != nil {
-			k.Log.Error("cannot mark watch_expired notified", "connector", w.Ref(), "error", err)
 		}
 	case store.WatchExpiring:
 		if !w.WarnedAt.IsZero() {
 			return
 		}
+		kind = store.NoticeWatchExpiring
 		left := w.ExpiresAt.Sub(now).Round(time.Second)
-		detail := fmt.Sprintf("Gmail watch expires at %s (in %s); renewal has not extended it", w.ExpiresAt.UTC().Format(time.RFC3339), left)
+		detail = fmt.Sprintf("Gmail watch expires at %s (in %s); renewal has not extended it", w.ExpiresAt.UTC().Format(time.RFC3339), left)
 		if w.LastError != "" {
 			detail += " (last error: " + w.LastError + ")"
 		}
-		if err := k.Store.Notice(ctx, store.Notice{Kind: store.NoticeWatchExpiring, ConnectorID: w.ConnectorID, Detail: detail}); err != nil {
-			k.Log.Error("cannot record watch_expiring notice", "connector", w.Ref(), "error", err)
-			return
-		}
-		if err := k.Store.MarkGmailWatchWarned(ctx, w.ConnectorID, now); err != nil {
-			k.Log.Error("cannot mark watch_expiring notified", "connector", w.Ref(), "error", err)
-		}
+	default:
+		return
+	}
+	if _, err := k.Store.NotifyGmailWatch(ctx, w.ConnectorID, w.ExpiresAt, kind, detail, now); err != nil {
+		k.Log.Error("cannot record watch notice", "kind", kind, "connector", w.Ref(), "error", err)
 	}
 }
 

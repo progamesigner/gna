@@ -93,9 +93,11 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
   labels change.
 - If a watch cannot be renewed and enters `GNA_WATCH_WARN_BEFORE` (24 hours by
   default), Gná writes one `watch_expiring` notice. If the watch expires, Gná
-  writes one `watch_expired` notice. If the first registration fails, Gná
-  writes one `watch_failed` notice. Renewal clears the error and resets the
-  alert state once the new expiration is past the warning window.
+  writes one `watch_expired` notice, even if the next reload renews it. If the
+  first registration fails, Gná writes one `watch_failed` notice. Gná records
+  each watch notice and its marker in one transaction, so a restart does not
+  write it twice. Renewal clears the error and resets the alert state once the
+  new expiration is past the warning window.
 - Push notifications are hints only. Gná still reads Gmail history from its
   durable cursor, deduplicates reported messages and keeps polling every
   `GNA_POLL_INTERVAL` as a fallback. If push stops or misses mail, fallback

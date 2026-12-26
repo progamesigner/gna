@@ -575,14 +575,28 @@ func nullID(id int64) any {
 
 // Notice records n and logs it.
 func (s *Store) Notice(ctx context.Context, n Notice) error {
-	s.log.Warn("notice", "kind", n.Kind, "subscription_id", n.SubscriptionID, "connector_id", n.ConnectorID, "detail", n.Detail)
-	detail := n.Detail
-	if len(detail) > 2000 {
-		detail = detail[:2000]
+	if err := s.insertNotice(ctx, s.db, n, time.Now()); err != nil {
+		return err
 	}
-	_, err := s.exec(ctx, s.db, `INSERT INTO notice (kind, subscription_id, connector_id, detail, created_at) VALUES (?, ?, ?, ?, ?)`,
-		n.Kind, nullID(n.SubscriptionID), nullID(n.ConnectorID), detail, s.ts(time.Now()))
+	s.logNotice(n)
+	return nil
+}
+
+func (s *Store) insertNotice(ctx context.Context, db querier, n Notice, at time.Time) error {
+	detail := n.Detail
+	if r := []rune(detail); len(r) > 2000 {
+		detail = string(r[:2000])
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	_, err := s.exec(ctx, db, `INSERT INTO notice (kind, subscription_id, connector_id, detail, created_at) VALUES (?, ?, ?, ?, ?)`,
+		n.Kind, nullID(n.SubscriptionID), nullID(n.ConnectorID), detail, s.ts(at))
 	return err
+}
+
+func (s *Store) logNotice(n Notice) {
+	s.log.Warn("notice", "kind", n.Kind, "subscription_id", n.SubscriptionID, "connector_id", n.ConnectorID, "detail", n.Detail)
 }
 
 func (s *Store) Notices(ctx context.Context) ([]Notice, error) {
