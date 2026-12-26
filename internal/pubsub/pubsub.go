@@ -239,6 +239,15 @@ type activePull struct {
 	done   chan struct{}
 }
 
+func (a *activePull) alive() bool {
+	select {
+	case <-a.done:
+		return false
+	default:
+		return true
+	}
+}
+
 func (a *activePull) stop() {
 	a.cancel()
 	<-a.done
@@ -255,7 +264,7 @@ func (r *Runner) Reconcile(parent context.Context, cfg *Config) {
 		}
 		return
 	}
-	if r.active != nil && r.active.cfg == *cfg {
+	if r.active != nil && r.active.cfg == *cfg && r.active.alive() {
 		return
 	}
 	if r.active != nil {
@@ -310,7 +319,14 @@ func (r *Runner) run(ctx context.Context, cfg Config, done chan struct{}) {
 			if r.Backoff != nil {
 				delay = r.Backoff(failures)
 			}
-			r.Log.Warn("pubsub pull failed; fallback polling continues", "failures", failures, "retry_in", delay, "error", err)
+			var ackErr *ackError
+			if errors.As(err, &ackErr) {
+				r.Log.Warn("pubsub acknowledge failed; fallback polling continues",
+					"count", ackErr.count, "failures", failures, "retry_in", delay, "error", ackErr.err)
+			} else {
+				r.Log.Warn("pubsub pull failed; fallback polling continues",
+					"failures", failures, "retry_in", delay, "error", err)
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -372,8 +388,18 @@ func (r *Runner) PullOnce(ctx context.Context, client *Client, subscription stri
 			}
 		}
 	}
-	if err := client.Acknowledge(ctx, subscription, ackIDs); err != nil && ctx.Err() == nil {
-		r.Log.Warn("pubsub acknowledge failed", "count", len(ackIDs), "error", err)
+	if err := client.Acknowledge(ctx, subscription, ackIDs); err != nil {
+		return hinted, &ackError{count: len(ackIDs), err: err}
 	}
 	return hinted, nil
 }
+
+type ackError struct {
+	count int
+	err   error
+}
+
+func (e *ackError) Error() string {
+	return fmt.Sprintf("acknowledge %d message(s): %v", e.count, e.err)
+}
+func (e *ackError) Unwrap() error { return e.err }

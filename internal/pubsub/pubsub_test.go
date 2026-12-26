@@ -3,10 +3,19 @@ package pubsub_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 
 	"github.com/progamesigner/gna/internal/fakepubsub"
 	"github.com/progamesigner/gna/internal/pubsub"
@@ -144,5 +153,364 @@ func TestRunnerLoopRecoversFromErrorsAndReloads(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if ps.PullCalls() > before+1 {
 		t.Fatalf("pull loop kept running after stop: %d -> %d", before, ps.PullCalls())
+	}
+}
+
+type replayMsg struct {
+	messageID string
+	data      string
+}
+
+// ackReplayServer fakes Pub/Sub pull/ack offline and replays unacked messages with new ack IDs.
+type ackReplayServer struct {
+	*httptest.Server
+	mu           sync.Mutex
+	seq          int
+	queue        []replayMsg
+	inFlight     map[string]replayMsg
+	failAcks     int
+	failedAckIDs []string
+	ackedIDs     []string
+	pullTimes    []time.Time
+}
+
+func newAckReplayServer(t *testing.T) *ackReplayServer {
+	t.Helper()
+	s := &ackReplayServer{inFlight: map[string]replayMsg{}}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":pull"):
+			s.handlePull(w)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":acknowledge"):
+			s.handleAck(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *ackReplayServer) client() *pubsub.Client {
+	return &pubsub.Client{
+		BaseURL:     s.URL,
+		HTTP:        s.Server.Client(),
+		TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fake-token"}),
+		MaxMessages: 100,
+	}
+}
+
+func (s *ackReplayServer) publishGmail(email string, historyID int64) {
+	raw, _ := json.Marshal(map[string]any{"emailAddress": email, "historyId": historyID})
+	s.mu.Lock()
+	s.seq++
+	s.queue = append(s.queue, replayMsg{
+		messageID: fmt.Sprintf("msg-%d", s.seq),
+		data:      base64.StdEncoding.EncodeToString(raw),
+	})
+	s.mu.Unlock()
+}
+
+func (s *ackReplayServer) setFailAcks(n int) {
+	s.mu.Lock()
+	s.failAcks = n
+	s.mu.Unlock()
+}
+
+func (s *ackReplayServer) acked() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.ackedIDs)
+}
+
+func (s *ackReplayServer) failedAcks() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.failedAckIDs)
+}
+
+func (s *ackReplayServer) pulls() []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.pullTimes)
+}
+
+func (s *ackReplayServer) handlePull(w http.ResponseWriter) {
+	s.mu.Lock()
+	s.pullTimes = append(s.pullTimes, time.Now())
+	batch := s.queue
+	s.queue = nil
+	var received []map[string]any
+	for _, m := range batch {
+		s.seq++
+		ackID := fmt.Sprintf("ack-%d", s.seq)
+		s.inFlight[ackID] = m
+		received = append(received, map[string]any{
+			"ackId": ackID,
+			"message": map[string]any{
+				"data":        m.data,
+				"messageId":   m.messageID,
+				"publishTime": time.Now().UTC().Format(time.RFC3339),
+			},
+		})
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"receivedMessages": received})
+}
+
+func (s *ackReplayServer) handleAck(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AckIDs []string `json:"ackIds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	if s.failAcks > 0 {
+		s.failAcks--
+		s.failedAckIDs = append(s.failedAckIDs, body.AckIDs...)
+		// Re-queue unacknowledged messages so the next pull replays them with new ack IDs.
+		for _, id := range body.AckIDs {
+			if m, ok := s.inFlight[id]; ok {
+				delete(s.inFlight, id)
+				s.queue = append(s.queue, m)
+			}
+		}
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 503, "message": "ack failed"}})
+		return
+	}
+	for _, id := range body.AckIDs {
+		if _, ok := s.inFlight[id]; ok {
+			delete(s.inFlight, id)
+			s.ackedIDs = append(s.ackedIDs, id)
+		}
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{})
+}
+
+func TestPullOnceReturnsAckErrorAfterDispatchingHints(t *testing.T) {
+	srv := newAckReplayServer(t)
+	srv.setFailAcks(1)
+	srv.publishGmail("me@example.com", 1001)
+
+	var hinted []string
+	r := &pubsub.Runner{
+		OnHint: func(email string) int {
+			hinted = append(hinted, email)
+			return 1
+		},
+		Log: storetest.Quiet,
+	}
+
+	n, err := r.PullOnce(t.Context(), srv.client(), "projects/p/subscriptions/s")
+	if err == nil {
+		t.Fatal("PullOnce err = nil on failed ack, want error")
+	}
+	if n != 1 || !slices.Equal(hinted, []string{"me@example.com"}) {
+		t.Fatalf("PullOnce = %d, hinted = %v, want 1 and [me@example.com]", n, hinted)
+	}
+	failed := srv.failedAcks()
+	if len(failed) != 1 {
+		t.Fatalf("failed acks = %v, want 1", failed)
+	}
+
+	// Next pull replays the unacked notification with a new ack ID and succeeds.
+	n, err = r.PullOnce(t.Context(), srv.client(), "projects/p/subscriptions/s")
+	if err != nil || n != 1 {
+		t.Fatalf("replay PullOnce = %d, %v, want 1, nil", n, err)
+	}
+	acked := srv.acked()
+	if len(acked) != 1 || acked[0] == failed[0] {
+		t.Fatalf("acked = %v, failed = %v, want one new ack ID", acked, failed)
+	}
+}
+
+func TestRunnerBacksOffOnAckFailuresAndRecoversOnReplay(t *testing.T) {
+	srv := newAckReplayServer(t)
+	srv.setFailAcks(3)
+	srv.publishGmail("me@example.com", 1001)
+
+	var mu sync.Mutex
+	var hinted []string
+	var backoffCalls []int
+	r := &pubsub.Runner{
+		NewClient: func(context.Context, pubsub.Config) (*pubsub.Client, error) { return srv.client(), nil },
+		OnHint: func(email string) int {
+			mu.Lock()
+			hinted = append(hinted, email)
+			mu.Unlock()
+			return 1
+		},
+		Backoff: func(failures int) time.Duration {
+			mu.Lock()
+			backoffCalls = append(backoffCalls, failures)
+			mu.Unlock()
+			return 30 * time.Millisecond * time.Duration(failures)
+		},
+		MinEmptyWait: 5 * time.Millisecond,
+		Log:          storetest.Quiet,
+	}
+	t.Cleanup(r.Stop)
+
+	cfg := pubsub.Config{
+		Topic:        "projects/p/topics/t",
+		Subscription: "projects/p/subscriptions/s",
+	}
+	r.Reconcile(t.Context(), &cfg)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for len(srv.acked()) < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for replayed ack to succeed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotBackoff := slices.Clone(backoffCalls)
+	gotHinted := slices.Clone(hinted)
+	mu.Unlock()
+	if !slices.Equal(gotBackoff, []int{1, 2, 3}) {
+		t.Fatalf("backoff failure counts = %v, want [1 2 3]", gotBackoff)
+	}
+	if len(gotHinted) < 1 || gotHinted[0] != "me@example.com" {
+		t.Fatalf("hinted = %v, want me@example.com preserved on first pull", gotHinted)
+	}
+	failed := srv.failedAcks()
+	acked := srv.acked()
+	if len(failed) != 3 || slices.Contains(failed, acked[0]) {
+		t.Fatalf("failed = %v, acked = %v, want 3 failed ack IDs and a distinct succeeded ack ID", failed, acked)
+	}
+	pulls := srv.pulls()
+	if len(pulls) < 4 {
+		t.Fatalf("pull count = %d, want at least 4", len(pulls))
+	}
+	// Backoff delays are 30ms + 60ms + 90ms = 180ms across the 3 failed acks.
+	if elapsed := pulls[3].Sub(pulls[0]); elapsed < 150*time.Millisecond {
+		t.Fatalf("elapsed across 3 failed acks = %v, want >= 150ms", elapsed)
+	}
+
+	// A later ack failure after recovery starts backoff back at failures=1.
+	srv.setFailAcks(1)
+	srv.publishGmail("work@example.com", 2001)
+	deadline = time.Now().Add(3 * time.Second)
+	for len(srv.acked()) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for second message ack")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	gotBackoff = slices.Clone(backoffCalls)
+	mu.Unlock()
+	if !slices.Equal(gotBackoff, []int{1, 2, 3, 1}) {
+		t.Fatalf("backoff failure counts after recovery = %v, want [1 2 3 1]", gotBackoff)
+	}
+}
+
+func TestRunnerCancelsDuringAckBackoff(t *testing.T) {
+	srv := newAckReplayServer(t)
+	srv.setFailAcks(1)
+	srv.publishGmail("me@example.com", 1001)
+
+	inBackoff := make(chan struct{})
+	var once sync.Once
+	r := &pubsub.Runner{
+		NewClient: func(context.Context, pubsub.Config) (*pubsub.Client, error) { return srv.client(), nil },
+		OnHint:    func(string) int { return 1 },
+		Backoff: func(int) time.Duration {
+			once.Do(func() { close(inBackoff) })
+			return time.Hour
+		},
+		MinEmptyWait: 5 * time.Millisecond,
+		Log:          storetest.Quiet,
+	}
+	t.Cleanup(r.Stop)
+
+	cfg := pubsub.Config{
+		Topic:        "projects/p/topics/t",
+		Subscription: "projects/p/subscriptions/s",
+	}
+	r.Reconcile(t.Context(), &cfg)
+
+	select {
+	case <-inBackoff:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting to enter ack backoff")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		r.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Runner.Stop hung during ack backoff")
+	}
+}
+
+func TestRunnerReconcileRestartsAfterClientInitFailure(t *testing.T) {
+	ps := fakepubsub.New(t)
+	ps.PollWait = 10 * time.Millisecond
+
+	var calls atomic.Int32
+	firstFailed := make(chan struct{})
+	hints := make(chan string, 4)
+	r := &pubsub.Runner{
+		NewClient: func(context.Context, pubsub.Config) (*pubsub.Client, error) {
+			if calls.Add(1) == 1 {
+				close(firstFailed)
+				return nil, errors.New("temporary client init error")
+			}
+			return ps.Client(), nil
+		},
+		OnHint:       func(email string) int { hints <- email; return 1 },
+		Backoff:      func(int) time.Duration { return 5 * time.Millisecond },
+		MinEmptyWait: 5 * time.Millisecond,
+		Log:          storetest.Quiet,
+	}
+	t.Cleanup(r.Stop)
+
+	cfg := pubsub.Config{
+		Topic:        "projects/p/topics/t",
+		Subscription: "projects/p/subscriptions/s",
+	}
+	r.Reconcile(t.Context(), &cfg)
+
+	select {
+	case <-firstFailed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first client init attempt")
+	}
+
+	ps.PublishGmail("me@example.com", 1009)
+
+	// Reconciling with the exact same config must restart the exited pull loop.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.Reconcile(t.Context(), &cfg)
+		select {
+		case got := <-hints:
+			if got != "me@example.com" {
+				t.Fatalf("hint = %q, want me@example.com", got)
+			}
+			if calls.Load() < 2 {
+				t.Fatalf("NewClient calls = %d, want >= 2", calls.Load())
+			}
+			return
+		case <-time.After(10 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatalf("unchanged Reconcile did not restart dead pull loop (NewClient calls = %d)", calls.Load())
+			}
+		}
 	}
 }
