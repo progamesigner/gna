@@ -133,19 +133,30 @@ func (w *Worker) loop(ctx context.Context) {
 	for {
 		var reply chan result
 		trigger := detector.TriggerPoll
+		// Hints do not bypass failure backoff; one pending hint stays buffered until the timer fires.
+		var hints <-chan struct{}
+		if failures == 0 {
+			hints = w.hints
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-w.hints:
+		case <-hints:
 			trigger = detector.TriggerHint
 		default:
 			select {
 			case <-ctx.Done():
 				return
-			case <-w.hints:
+			case <-hints:
 				trigger = detector.TriggerHint
 			case <-timer.C:
-				trigger = detector.TriggerPoll
+				if failures > 0 {
+					select {
+					case <-w.hints:
+						trigger = detector.TriggerHint
+					default:
+					}
+				}
 			case req := <-w.now:
 				reply = req.reply
 				trigger = req.trigger
