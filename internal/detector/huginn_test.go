@@ -327,3 +327,48 @@ func TestPendingEventsKeepTheirTrigger(t *testing.T) {
 		}
 	})
 }
+
+func TestEnablingSinkNeverSendsShadowItemsOnReplay(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		h := newFakeHuginn(t)
+		e.tick(baseline)
+		start, err := e.db.Cursor(e.ctx, e.sub.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		e.tick(events(1))
+		if err := e.db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		e.open()
+		e.useHuginn(h)
+		e.tick(events(0))
+		if n := len(h.requests()); n != 0 {
+			t.Fatalf("enabling the sink sent %d requests", n)
+		}
+
+		// Replay the Shadow message in the same poll as a fresh reply.
+		if err := e.db.PutCursor(e.ctx, e.sub, start.Position, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		reply := e.gmail.Add("thread-a", []string{label}, time.Time{})
+		e.tick(events(1))
+		e.gmail.AddLabel(old, label)
+		e.tick(events(0))
+
+		r := h.requests()
+		if len(r) != 1 {
+			t.Fatalf("got %d requests, want one", len(r))
+		}
+		if ids := r[0].body.Context.ItemIDs; !slices.Equal(ids, []string{reply}) {
+			t.Fatalf("sent %v, want only %s", ids, reply)
+		}
+		got := e.events()
+		if len(got) != 2 || got[0].Status != store.StatusShadow || got[0].Attempts != 0 ||
+			!slices.Equal(got[0].ItemIDs, []string{old}) || got[1].Status != store.StatusDelivered {
+			t.Fatalf("unexpected event history for %s and %s", old, reply)
+		}
+	})
+}
