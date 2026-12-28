@@ -202,8 +202,9 @@ func (s *Store) SaveGmailWatch(ctx context.Context, connectorID int64, topic str
 	return nil
 }
 
-// RecordGmailWatchError stores the latest watch registration or renewal failure without
-// erasing an existing watch's expiration or notification markers.
+// RecordGmailWatchError stores the latest watch registration or renewal failure. A watch
+// for the same topic and labels keeps its expiration and notification markers. One for
+// other settings is forgotten, because it does not deliver what they ask for.
 func (s *Store) RecordGmailWatchError(ctx context.Context, connectorID int64, topic string, labelIDs []string, errMsg string, now time.Time) error {
 	if labelIDs == nil {
 		labelIDs = []string{}
@@ -211,14 +212,28 @@ func (s *Store) RecordGmailWatchError(ctx context.Context, connectorID int64, to
 	labelsJSON, _ := json.Marshal(labelIDs)
 	msg := cleanError(errMsg)
 	ts := s.ts(now)
-	_, err := s.exec(ctx, s.db, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := s.exec(ctx, tx, `
+		UPDATE gmail_watch SET topic = ?, label_ids = ?, history_id = '', expires_at = NULL, renewed_at = NULL,
+			warned_at = NULL, expired_notified_at = NULL
+		WHERE connector_id = ? AND (topic <> ? OR label_ids <> ?)`,
+		topic, string(labelsJSON), connectorID, topic, string(labelsJSON)); err != nil {
+		return err
+	}
+	if _, err := s.exec(ctx, tx, `
 		INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
 			last_error, last_error_at, created_at, updated_at)
 		VALUES (?, ?, ?, '', NULL, NULL, ?, ?, ?, ?)
 		ON CONFLICT (connector_id) DO UPDATE SET
 			last_error = excluded.last_error, last_error_at = excluded.last_error_at, updated_at = excluded.updated_at`,
-		connectorID, topic, string(labelsJSON), msg, ts, ts, ts)
-	return err
+		connectorID, topic, string(labelsJSON), msg, ts, ts, ts); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // NotifyGmailWatch marks the watch's alert column and inserts the matching notice in one
@@ -283,16 +298,23 @@ func (s *Store) NotifyGmailWatch(ctx context.Context, connectorID int64, expecte
 	return true, nil
 }
 
-// ClearPushFailed lets the next push failure leave a notice again.
-func (s *Store) ClearPushFailed(ctx context.Context) error {
-	_, err := s.exec(ctx, s.db, `UPDATE gmail_watch SET push_failed_at = NULL, updated_at = ? WHERE push_failed_at IS NOT NULL`,
-		s.ts(time.Now()))
+// ClearPushFailed lets the next push failure leave a notice again, for accounts whose
+// last such notice is from before a pull worked.
+func (s *Store) ClearPushFailed(ctx context.Context, workedAt time.Time) error {
+	_, err := s.exec(ctx, s.db, `UPDATE gmail_watch SET push_failed_at = NULL, updated_at = ? WHERE push_failed_at < ?`,
+		s.ts(time.Now()), s.ts(workedAt))
 	return err
 }
 
 // DeleteGmailWatch removes the stored watch row for connectorID.
 func (s *Store) DeleteGmailWatch(ctx context.Context, connectorID int64) error {
 	_, err := s.exec(ctx, s.db, `DELETE FROM gmail_watch WHERE connector_id = ?`, connectorID)
+	return err
+}
+
+// DeleteGmailWatches removes every stored watch.
+func (s *Store) DeleteGmailWatches(ctx context.Context) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM gmail_watch`)
 	return err
 }
 
@@ -321,8 +343,13 @@ func (s *Store) catchups(ctx context.Context, db querier, where string, args ...
 	return out, rows.Err()
 }
 
+// cleanText drops what PostgreSQL refuses to store.
+func cleanText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\ufffd"), "\x00", "")
+}
+
 func cleanError(s string) string {
-	s = strings.ReplaceAll(strings.ToValidUTF8(s, "\ufffd"), "\x00", "")
+	s = cleanText(s)
 	if r := []rune(s); len(r) > 500 {
 		s = string(r[:500])
 	}

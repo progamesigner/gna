@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -527,8 +528,20 @@ func TestIdlePullIsNotAFailure(t *testing.T) {
 			c := ps.Client()
 			c.HTTP = &http.Client{Timeout: 50 * time.Millisecond}
 			c.PullWait = tc.pullWait
-			if msgs, err := c.Pull(t.Context(), "projects/p/subscriptions/s"); err != nil || len(msgs) != 0 {
-				t.Fatalf("Pull = %v, %v", msgs, err)
+			r := &pubsub.Runner{
+				NewClient:    func(context.Context, pubsub.Config) (*pubsub.Client, error) { return c, nil },
+				MinEmptyWait: time.Millisecond,
+				Log:          storetest.Quiet,
+			}
+			t.Cleanup(r.Stop)
+			r.Reconcile(t.Context(), &pubsub.Config{Subscription: "projects/p/subscriptions/s"})
+			for start := time.Now(); ps.PullCalls() < 3; time.Sleep(time.Millisecond) {
+				if time.Since(start) > 5*time.Second {
+					t.Fatal("stopped pulling")
+				}
+				if h := r.Health(); h.Err != nil {
+					t.Fatalf("health = %+v", h)
+				}
 			}
 		})
 	}
@@ -544,12 +557,76 @@ func TestPullStillFailsWithoutATokenOrWhenStopped(t *testing.T) {
 	ps.PollWait = time.Hour
 	c := ps.Client()
 	c.TokenSource = tokenFunc(func() (*oauth2.Token, error) { return nil, context.DeadlineExceeded })
-	if _, err := c.Pull(t.Context(), "projects/p/subscriptions/s"); err == nil {
-		t.Fatal("a token timeout counted as an empty pull")
+	if _, err := c.Pull(t.Context(), "projects/p/subscriptions/s"); err == nil || strings.Contains(err.Error(), "no answer") {
+		t.Fatal("a token timeout counted as an unanswered pull")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := ps.Client().Pull(ctx, "projects/p/subscriptions/s"); err == nil {
-		t.Fatal("a stopped pull counted as an empty one")
+	if _, err := ps.Client().Pull(ctx, "projects/p/subscriptions/s"); err == nil || strings.Contains(err.Error(), "no answer") {
+		t.Fatal("a stopped pull counted as an unanswered one")
+	}
+}
+
+// A pull without an answer neither ends a failure nor is one, but a row of them is an
+// idle mailbox: one error must not count as a failure that lasts all night.
+func TestUnansweredPullsDoNotHideAFailure(t *testing.T) {
+	arrived := make(chan struct{}) // a pull reached the server, so the one before is over
+	answers := make(chan int)      // its status, or 0 for no answer
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case arrived <- struct{}{}:
+		case <-r.Context().Done():
+			return
+		}
+		select {
+		case status := <-answers:
+			if status == 0 {
+				<-r.Context().Done()
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, "{}")
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	r := &pubsub.Runner{
+		NewClient: func(context.Context, pubsub.Config) (*pubsub.Client, error) {
+			return &pubsub.Client{BaseURL: srv.URL, HTTP: srv.Client(), PullWait: time.Second}, nil
+		},
+		Backoff:      func(int) time.Duration { return time.Millisecond },
+		MinEmptyWait: time.Millisecond,
+		Log:          storetest.Quiet,
+	}
+	t.Cleanup(r.Stop)
+	r.Reconcile(t.Context(), &pubsub.Config{Subscription: "projects/p/subscriptions/s"})
+	<-arrived
+	// after answers pulls and returns the health once the last of them is over.
+	after := func(statuses ...int) pubsub.Health {
+		for _, status := range statuses {
+			answers <- status
+			<-arrived
+		}
+		return r.Health()
+	}
+
+	first := after(503)
+	if first.Err == nil {
+		t.Fatal("503 is not a failure")
+	}
+	if h := after(0, 503, 503, 0); h.Err == nil || !h.FailingSince.Equal(first.FailingSince) || !h.WorkedAt.IsZero() {
+		t.Fatalf("an unanswered pull ended the failure: %+v", h)
+	}
+	worked := after(200)
+	if worked.Err != nil || worked.WorkedAt.IsZero() {
+		t.Fatalf("an answer did not end the failure: %+v", worked)
+	}
+	if h := after(503); h.Err == nil || !h.WorkedAt.Equal(worked.WorkedAt) {
+		t.Fatalf("a failure forgot the last answer: %+v", h)
+	}
+	if h := after(0, 0, 0, 0, 0); h.Err != nil || !h.WorkedAt.Equal(worked.WorkedAt) {
+		t.Fatalf("an idle mailbox still fails: %+v", h)
 	}
 }

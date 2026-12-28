@@ -155,6 +155,13 @@ func DecodeNotification(encoded string) (Notification, error) {
 // Google only promises to answer within "a bounded amount of time".
 const defaultPullWait = 90 * time.Second
 
+// idlePulls is how many pulls in a row without an answer mean an idle mailbox and no longer
+// a failure. They take less time than an outage does, so one error leaves no notice.
+const idlePulls = 5
+
+// errNoAnswer is a pull that got no answer in time. It says nothing about messages.
+var errNoAnswer = errors.New("pubsub: no answer to the pull")
+
 // Client pulls and acknowledges messages on a Pub/Sub subscription via the REST API.
 type Client struct {
 	BaseURL     string
@@ -199,7 +206,7 @@ func (c *Client) service(ctx context.Context, timeout time.Duration) (*api.Servi
 	return api.NewService(ctx, opts...)
 }
 
-// Pull returns the waiting messages. No answer within PullWait means there were none.
+// Pull returns the waiting messages, or errNoAnswer after PullWait.
 func (c *Client) Pull(ctx context.Context, subscription string) ([]*api.ReceivedMessage, error) {
 	svc, err := c.service(ctx, 0)
 	if err != nil {
@@ -214,7 +221,7 @@ func (c *Client) Pull(ctx context.Context, subscription string) ([]*api.Received
 	res, err := svc.Projects.Subscriptions.Pull(subscription, &api.PullRequest{MaxMessages: maxMsgs}).Context(pullCtx).Do()
 	if err != nil {
 		if ctx.Err() == nil && pullCtx.Err() != nil {
-			return nil, nil
+			return nil, errNoAnswer
 		}
 		return nil, err
 	}
@@ -254,9 +261,9 @@ type Runner struct {
 	health   Health
 }
 
-// Health is how pulling goes. Its zero value means that no pull has finished yet.
+// Health is how pulling goes. Its zero value means that nothing is known yet.
 type Health struct {
-	Working bool // the last pull worked
+	WorkedAt time.Time // when Pub/Sub last answered a pull, zero if it has not yet
 	// Set while pulls fail: when the first of them did, and why the last one did.
 	FailingSince time.Time
 	Err          error
@@ -272,13 +279,20 @@ func (r *Runner) record(err error) {
 	r.healthMu.Lock()
 	defer r.healthMu.Unlock()
 	if err == nil {
-		r.health = Health{Working: true}
+		r.health = Health{WorkedAt: time.Now()}
 		return
 	}
 	if r.health.Err == nil {
-		r.health = Health{FailingSince: time.Now()}
+		r.health.FailingSince = time.Now()
 	}
 	r.health.Err = err
+}
+
+// forgetFailure ends a failure that nothing has confirmed for a while.
+func (r *Runner) forgetFailure() {
+	r.healthMu.Lock()
+	r.health = Health{WorkedAt: r.health.WorkedAt}
+	r.healthMu.Unlock()
 }
 
 type activePull struct {
@@ -360,10 +374,18 @@ func (r *Runner) run(ctx context.Context, cfg Config, done chan struct{}) {
 	if minWait <= 0 {
 		minWait = 200 * time.Millisecond
 	}
-	failures := 0
+	failures, unanswered := 0, 0
 	for ctx.Err() == nil {
 		start := time.Now()
 		n, err := r.PullOnce(ctx, client, cfg.Subscription)
+		if errors.Is(err, errNoAnswer) {
+			failures = 0
+			if unanswered++; unanswered >= idlePulls {
+				r.forgetFailure()
+			}
+			continue
+		}
+		unanswered = 0
 		if err != nil {
 			if ctx.Err() != nil {
 				return

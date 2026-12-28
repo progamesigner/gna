@@ -101,14 +101,8 @@ func (a *app) gmailPubSubRemove(ctx context.Context, args []string, out io.Write
 	if err := a.db.DeleteCredential(ctx, pubsub.CredentialName); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	watches, err := a.db.GmailWatches(ctx, "")
-	if err != nil {
+	if err := a.db.DeleteGmailWatches(ctx); err != nil {
 		return err
-	}
-	for _, w := range watches {
-		if err := a.db.DeleteGmailWatch(ctx, w.ConnectorID); err != nil {
-			return err
-		}
 	}
 	fmt.Fprintln(out, "Removed Gmail Pub/Sub configuration: Gná will run in polling-only mode.")
 	return nil
@@ -154,13 +148,12 @@ func (a *app) clock() time.Time {
 }
 
 // noticePushFailure leaves each account one notice once pulls have failed for as long as an
-// outage takes, and allows the next one when a pull works again.
+// outage takes, and allows the next one once a pull has worked.
 func (a *app) noticePushFailure(ctx context.Context, h pubsub.Health, accounts []gmail.WatchAccount) {
-	if h.Working {
-		if err := a.db.ClearPushFailed(ctx); err != nil {
+	if !h.WorkedAt.IsZero() {
+		if err := a.db.ClearPushFailed(ctx, h.WorkedAt); err != nil {
 			a.log.Error("cannot clear pubsub failure", "error", err)
 		}
-		return
 	}
 	if h.Err == nil || time.Since(h.FailingSince) < cmp.Or(a.db.OutageAfter, store.DefaultOutageAfter) {
 		return

@@ -379,3 +379,53 @@ func TestPersistentPushFailureLeavesOneNoticePerAccount(t *testing.T) {
 		want("no client", s, 3)
 	})
 }
+
+// A registration that Gmail accepts after the settings are gone must not stay on record.
+func TestRemovedPubSubLeavesNoWatch(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		h := newHarness(t, dsn)
+		h.configurePubSub(fakepubsub.New(t))
+		s := h.serve()
+		s.reload()
+		w, err := h.a.db.GmailWatch(t.Context(), h.sub.ConnectorID)
+		if err != nil || w == nil {
+			t.Fatal(w, err)
+		}
+		h.run(false, func(b *bytes.Buffer) error { return h.a.gmailPubSub(t.Context(), []string{"remove"}, nil, b) })
+		if err := h.a.db.SaveGmailWatch(t.Context(), w.ConnectorID, w.Topic, w.LabelIDs, "1", w.ExpiresAt, time.Now(), true); err != nil {
+			t.Fatal(err)
+		}
+		s.reload()
+		if w, err := h.a.db.GmailWatch(t.Context(), h.sub.ConnectorID); err != nil || w != nil {
+			t.Fatalf("watch %+v, %v", w, err)
+		}
+	})
+}
+
+// A recovery between two reloads still ends the failure, so the next one is reported.
+func TestPushNoticeAfterAShortRecovery(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		h := newHarness(t, dsn)
+		h.configurePubSub(fakepubsub.New(t))
+		h.serve().reload()
+		accounts := []gmail.WatchAccount{{ConnectorID: h.sub.ConnectorID}}
+		now := time.Now()
+		for _, tc := range []struct {
+			what              string
+			workedAt, failing time.Time
+			want              int
+		}{
+			{"first failure", time.Time{}, now.Add(-time.Hour), 1},
+			{"restarted", time.Time{}, now.Add(-30 * time.Minute), 1},
+			{"worked before the notice", now.Add(-2 * time.Hour), now.Add(-time.Hour), 1},
+			{"worked since the notice", now.Add(time.Minute), now.Add(-20 * time.Minute), 2},
+		} {
+			h.a.noticePushFailure(t.Context(), pubsub.Health{WorkedAt: tc.workedAt, FailingSince: tc.failing,
+				Err: errors.New("HTTP 502 \xff\xfe\x00")}, accounts)
+			notices, err := h.a.db.Notices(t.Context())
+			if err != nil || len(notices) != tc.want {
+				t.Fatalf("%s: %d notices, %v; want %d", tc.what, len(notices), err, tc.want)
+			}
+		}
+	})
+}

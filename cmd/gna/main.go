@@ -262,6 +262,10 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 		if errors.Is(err, store.ErrNotFound) {
 			runner.Reconcile(ctx, nil)
 			keeper.Stop()
+			// A registration that was under way may have recorded its watch after the removal.
+			if err := a.db.DeleteGmailWatches(ctx); err != nil {
+				a.log.Error("cannot delete gmail watches", "error", err)
+			}
 			return
 		}
 		if err != nil {

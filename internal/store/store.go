@@ -584,7 +584,7 @@ func (s *Store) Notice(ctx context.Context, n Notice) error {
 }
 
 func (s *Store) insertNotice(ctx context.Context, db querier, n Notice, at time.Time) error {
-	detail := n.Detail
+	detail := cleanText(n.Detail)
 	if r := []rune(detail); len(r) > 2000 {
 		detail = string(r[:2000])
 	}

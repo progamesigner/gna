@@ -96,8 +96,10 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
   writes one `watch_expired` notice, even if the next reload renews it. If the
   first registration fails, Gná writes one `watch_failed` notice. Gná records
   each watch notice and its marker in one transaction, so a restart does not
-  write it twice. Renewal clears the error and resets the alert state once the
-  new expiration is past the warning window.
+  write it twice. A refused change of the topic or the watched labels counts as
+  a failed first registration, even while the old watch still runs. Renewal
+  clears the error and resets the alert state once the new expiration is past
+  the warning window.
 - If Gmail refuses a registration or renewal, `serve` tries again at a later
   reload. The wait starts at `GNA_BACKOFF_BASE` and doubles up to
   `GNA_BACKOFF_MAX`, so after you fix the cause it can take that long until the
@@ -108,13 +110,14 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
 - If pulling from Pub/Sub keeps failing for as long as the
   [outage threshold](health.md#what-counts-as-an-outage), Gná writes one
   `push_failed` notice for each account with a Gmail watch. The next one can
-  only follow after a pull has worked again. The time starts again when `serve`
-  restarts. Until then the failure is only in the log of `serve`; `gna status`
-  and `gna health` do not show it.
-- A pull that gets no answer for 90 seconds counts as a pull without messages,
-  because Pub/Sub holds a pull open while there are none. Gná therefore does
-  not notice a Pub/Sub that accepts connections and never answers. Polling
-  still catches the mail.
+  only follow after Pub/Sub has answered a pull again. The time starts again
+  when `serve` restarts. Until then the failure is only in the log of `serve`;
+  `gna status` and `gna health` do not show it.
+- Pub/Sub holds a pull open while there are no messages, so 90 seconds without
+  an answer are not a failure. They do not end one either, but after five such
+  pulls in a row Gná takes the mailbox for idle and forgets the failure. Gná
+  therefore does not notice a Pub/Sub that accepts connections and never
+  answers. Polling still catches the mail.
 - Push notifications are hints only. Gná still reads Gmail history from its
   durable cursor, deduplicates reported messages and keeps polling every
   `GNA_POLL_INTERVAL` as a fallback. If push stops or misses mail, fallback

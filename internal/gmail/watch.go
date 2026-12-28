@@ -175,7 +175,7 @@ func (k *WatchKeeper) syncOne(ctx context.Context, topic string, a WatchAccount,
 			return
 		}
 		if err != nil {
-			k.deferRetry(a.ConnectorID, now)
+			k.deferRetry(a.ConnectorID, k.now()) // Gmail may have taken minutes to fail
 			k.Log.Warn("gmail watch renewal failed", "connector", ref, "error", err)
 			if saveErr := k.Store.RecordGmailWatchError(ctx, a.ConnectorID, topic, labels, err.Error(), now); saveErr != nil {
 				k.Log.Error("cannot record gmail watch error", "connector", ref, "error", saveErr)

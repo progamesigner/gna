@@ -60,7 +60,7 @@ func TestGmailWatchLifecycleAndIdentityIsolation(t *testing.T) {
 		if err != nil || !wrote {
 			t.Fatalf("notify expiring = %v, %v", wrote, err)
 		}
-		if err := db.RecordGmailWatchError(ctx, cPersonal.ID, topic, []string{"L1"}, "http 503", now.Add(6*24*time.Hour+time.Minute)); err != nil {
+		if err := db.RecordGmailWatchError(ctx, cPersonal.ID, topic, []string{"L1", "L2"}, "http 503", now.Add(6*24*time.Hour+time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 		w, err = db.GmailWatch(ctx, cPersonal.ID)

@@ -453,3 +453,101 @@ func TestWatchKeeperRecordsExpiryOnSuccessfulLateRenewal(t *testing.T) {
 		}
 	})
 }
+
+// A registration can take minutes to fail, and the wait starts when it has.
+func TestWatchRetryWaitStartsAtTheFailure(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		db := storetest.Open(t, dsn)
+		fg := fakegmail.New(t)
+		fg.FailWatch(403)
+		c, err := db.PutConnector(t.Context(), "personal", "google", "me@example.com",
+			[]string{gmail.ScopeMetadata}, map[string]string{"refresh_token": "r"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		k := &gmail.WatchKeeper{
+			Client: func(string) *gmail.Client {
+				now = now.Add(4 * time.Minute) // Gmail takes this long to answer
+				return fg.Client()
+			},
+			Store: db, RenewBefore: 48 * time.Hour, WarnBefore: 24 * time.Hour,
+			Backoff: func(int) time.Duration { return time.Minute },
+			Now:     func() time.Time { return now },
+			Log:     storetest.Quiet,
+		}
+		acct := []gmail.WatchAccount{{ConnectorID: c.ID, Identity: "personal", Account: "me@example.com", LabelIDs: []string{"L1"}}}
+		k.Sync(t.Context(), testTopic, acct, nil)
+		k.Sync(t.Context(), testTopic, acct, nil)
+		if n := fg.WatchAttempts(); n != 1 {
+			t.Fatalf("%d attempts without a wait", n)
+		}
+		now = now.Add(time.Minute)
+		k.Sync(t.Context(), testTopic, acct, nil)
+		if n := fg.WatchAttempts(); n != 2 {
+			t.Fatalf("%d attempts after the wait", n)
+		}
+	})
+}
+
+// A watch for other settings than the current ones does not deliver what they ask for.
+func TestFailedChangeOfAWatchIsReportedOnce(t *testing.T) {
+	for name, change := range map[string]struct{ topic, label string }{
+		"topic":  {"projects/p/topics/other", "L1"},
+		"labels": {testTopic, "L2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			storetest.Each(t, func(t *testing.T, dsn string) {
+				db := storetest.Open(t, dsn)
+				fg := fakegmail.New(t)
+				ctx := t.Context()
+				c, err := db.PutConnector(ctx, "personal", "google", "me@example.com",
+					[]string{gmail.ScopeMetadata}, map[string]string{"refresh_token": "r"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now().UTC().Truncate(time.Second)
+				k := &gmail.WatchKeeper{
+					Client: func(string) *gmail.Client { return fg.Client() },
+					Store:  db, RenewBefore: 48 * time.Hour, WarnBefore: 24 * time.Hour,
+					Now: func() time.Time { return now }, Log: storetest.Quiet,
+				}
+				sync := func(topic, label string) (string, int) {
+					t.Helper()
+					k.Sync(ctx, topic, []gmail.WatchAccount{{ConnectorID: c.ID, Identity: "personal",
+						Account: "me@example.com", LabelIDs: []string{label}}}, nil)
+					w, err := db.GmailWatch(ctx, c.ID)
+					if err != nil || w == nil {
+						t.Fatal(w, err)
+					}
+					notices, _ := db.Notices(ctx)
+					for _, n := range notices {
+						if n.Kind != store.NoticeWatchFailed {
+							t.Fatalf("notice %+v", n)
+						}
+					}
+					return w.State(now, k.WarnBefore), len(notices)
+				}
+				if state, n := sync(testTopic, "L1"); state != store.WatchOK || n != 0 {
+					t.Fatalf("registered: %s, %d notices", state, n)
+				}
+				fg.FailWatch(403)
+				for range 3 {
+					if state, n := sync(change.topic, change.label); state != store.WatchFailed || n != 1 {
+						t.Fatalf("change refused: %s, %d notices", state, n)
+					}
+				}
+				fg.FailWatch(0)
+				if state, n := sync(change.topic, change.label); state != store.WatchOK || n != 1 {
+					t.Fatalf("change accepted: %s, %d notices", state, n)
+				}
+				// A renewal that fails while the watch still runs is no such failure.
+				fg.FailWatch(503)
+				now = now.Add(6 * 24 * time.Hour).Add(-12 * time.Hour)
+				if state, n := sync(change.topic, change.label); state != store.WatchOK || n != 1 {
+					t.Fatalf("renewal refused: %s, %d notices", state, n)
+				}
+			})
+		})
+	}
+}
