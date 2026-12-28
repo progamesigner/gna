@@ -552,6 +552,7 @@ const (
 	NoticeWatchExpiring      = "watch_expiring"
 	NoticeWatchExpired       = "watch_expired"
 	NoticeWatchFailed        = "watch_failed"
+	NoticePushFailed         = "push_failed"
 )
 
 // Notice is something a person should hear about. It concerns one subscription, or one

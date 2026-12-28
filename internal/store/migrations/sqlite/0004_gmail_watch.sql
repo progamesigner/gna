@@ -11,6 +11,7 @@ CREATE TABLE gmail_watch (
 	last_error_at TEXT CHECK (last_error_at IS NULL OR last_error_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
 	warned_at TEXT CHECK (warned_at IS NULL OR warned_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
 	expired_notified_at TEXT CHECK (expired_notified_at IS NULL OR expired_notified_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
+	push_failed_at TEXT CHECK (push_failed_at IS NULL OR push_failed_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
 	created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
 	updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) CHECK (updated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
 	CONSTRAINT gmail_watch_connector_id_key UNIQUE (connector_id),
@@ -27,16 +28,16 @@ CREATE TABLE reconcile_catchup (
 ) STRICT;
 CREATE INDEX reconcile_catchup_subscription_id_recorded_at_idx ON reconcile_catchup (subscription_id, recorded_at);
 
--- Allow connector-scoped notices for Gmail watch warnings, expiry and registration failure.
+-- Allow connector-scoped notices for Gmail watches and for failing Pub/Sub pulls.
 CREATE TABLE notice_new (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	kind TEXT NOT NULL CHECK (kind IN ('subscription_paused', 'cursor_expired', 'connector_revoked', 'watch_expiring', 'watch_expired', 'watch_failed')),
+	kind TEXT NOT NULL CHECK (kind IN ('subscription_paused', 'cursor_expired', 'connector_revoked', 'watch_expiring', 'watch_expired', 'watch_failed', 'push_failed')),
 	subscription_id INTEGER REFERENCES subscription (id) ON DELETE RESTRICT,
 	connector_id INTEGER REFERENCES connector (id) ON DELETE RESTRICT,
 	detail TEXT NOT NULL CHECK (length(detail) BETWEEN 1 AND 2000),
 	created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
 	CONSTRAINT notice_subject_check CHECK (
-		(kind IN ('connector_revoked', 'watch_expiring', 'watch_expired', 'watch_failed') AND connector_id IS NOT NULL AND subscription_id IS NULL) OR
+		(kind IN ('connector_revoked', 'watch_expiring', 'watch_expired', 'watch_failed', 'push_failed') AND connector_id IS NOT NULL AND subscription_id IS NULL) OR
 		(kind IN ('subscription_paused', 'cursor_expired') AND subscription_id IS NOT NULL AND connector_id IS NULL))
 ) STRICT;
 INSERT INTO notice_new (id, kind, subscription_id, connector_id, detail, created_at)

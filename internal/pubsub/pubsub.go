@@ -4,6 +4,7 @@
 package pubsub
 
 import (
+	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/base64"
@@ -150,12 +151,18 @@ func DecodeNotification(encoded string) (Notification, error) {
 	return Notification{EmailAddress: email, HistoryID: hid}, nil
 }
 
+// defaultPullWait is longer than Pub/Sub is expected to hold a pull with no messages.
+// Google only promises to answer within "a bounded amount of time".
+const defaultPullWait = 90 * time.Second
+
 // Client pulls and acknowledges messages on a Pub/Sub subscription via the REST API.
 type Client struct {
 	BaseURL     string
 	HTTP        *http.Client
 	TokenSource oauth2.TokenSource
 	MaxMessages int64
+	// PullWait is how long a pull may stay unanswered; 0 means defaultPullWait.
+	PullWait time.Duration
 }
 
 // NewClient builds a Pub/Sub Client authenticated with cfg's service account key.
@@ -176,11 +183,12 @@ func NewClient(ctx context.Context, cfg Config, baseURL string, hc *http.Client)
 	}, nil
 }
 
-func (c *Client) service(ctx context.Context) (*api.Service, error) {
+func (c *Client) service(ctx context.Context, timeout time.Duration) (*api.Service, error) {
 	var hc http.Client
 	if c.HTTP != nil {
 		hc = *c.HTTP
 	}
+	hc.Timeout = timeout
 	if c.TokenSource != nil {
 		hc.Transport = &oauth2.Transport{Base: hc.Transport, Source: c.TokenSource}
 	}
@@ -191,8 +199,9 @@ func (c *Client) service(ctx context.Context) (*api.Service, error) {
 	return api.NewService(ctx, opts...)
 }
 
+// Pull returns the waiting messages. No answer within PullWait means there were none.
 func (c *Client) Pull(ctx context.Context, subscription string) ([]*api.ReceivedMessage, error) {
-	svc, err := c.service(ctx)
+	svc, err := c.service(ctx, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -200,8 +209,13 @@ func (c *Client) Pull(ctx context.Context, subscription string) ([]*api.Received
 	if maxMsgs <= 0 {
 		maxMsgs = 100
 	}
-	res, err := svc.Projects.Subscriptions.Pull(subscription, &api.PullRequest{MaxMessages: maxMsgs}).Context(ctx).Do()
+	pullCtx, cancel := context.WithTimeout(ctx, cmp.Or(c.PullWait, defaultPullWait))
+	defer cancel()
+	res, err := svc.Projects.Subscriptions.Pull(subscription, &api.PullRequest{MaxMessages: maxMsgs}).Context(pullCtx).Do()
 	if err != nil {
+		if ctx.Err() == nil && pullCtx.Err() != nil {
+			return nil, nil
+		}
 		return nil, err
 	}
 	return res.ReceivedMessages, nil
@@ -211,7 +225,11 @@ func (c *Client) Acknowledge(ctx context.Context, subscription string, ackIDs []
 	if len(ackIDs) == 0 {
 		return nil
 	}
-	svc, err := c.service(ctx)
+	var timeout time.Duration
+	if c.HTTP != nil {
+		timeout = c.HTTP.Timeout
+	}
+	svc, err := c.service(ctx, timeout)
 	if err != nil {
 		return err
 	}
@@ -231,6 +249,36 @@ type Runner struct {
 
 	mu     sync.Mutex
 	active *activePull
+
+	healthMu sync.Mutex // not mu, which Reconcile holds while it waits for the loop
+	health   Health
+}
+
+// Health is how pulling goes. Its zero value means that no pull has finished yet.
+type Health struct {
+	Working bool // the last pull worked
+	// Set while pulls fail: when the first of them did, and why the last one did.
+	FailingSince time.Time
+	Err          error
+}
+
+func (r *Runner) Health() Health {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	return r.health
+}
+
+func (r *Runner) record(err error) {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	if err == nil {
+		r.health = Health{Working: true}
+		return
+	}
+	if r.health.Err == nil {
+		r.health = Health{FailingSince: time.Now()}
+	}
+	r.health.Err = err
 }
 
 type activePull struct {
@@ -269,6 +317,11 @@ func (r *Runner) Reconcile(parent context.Context, cfg *Config) {
 	}
 	if r.active != nil {
 		r.active.stop()
+		if r.active.cfg != *cfg {
+			r.healthMu.Lock()
+			r.health = Health{}
+			r.healthMu.Unlock()
+		}
 		r.active = nil
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -300,6 +353,7 @@ func (r *Runner) run(ctx context.Context, cfg Config, done chan struct{}) {
 	client, err := r.client(ctx, cfg)
 	if err != nil {
 		r.Log.Error("cannot initialize pubsub client; fallback polling continues", "error", err)
+		r.record(err)
 		return
 	}
 	minWait := r.MinEmptyWait
@@ -314,6 +368,7 @@ func (r *Runner) run(ctx context.Context, cfg Config, done chan struct{}) {
 			if ctx.Err() != nil {
 				return
 			}
+			r.record(err)
 			failures++
 			delay := time.Second
 			if r.Backoff != nil {
@@ -334,6 +389,7 @@ func (r *Runner) run(ctx context.Context, cfg Config, done chan struct{}) {
 			}
 			continue
 		}
+		r.record(nil)
 		failures = 0
 		if n == 0 {
 			if wait := minWait - time.Since(start); wait > 0 {

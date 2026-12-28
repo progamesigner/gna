@@ -514,3 +514,42 @@ func TestRunnerReconcileRestartsAfterClientInitFailure(t *testing.T) {
 		}
 	}
 }
+
+// Pub/Sub answers an idle pull late or not at all, and neither is a failure.
+func TestIdlePullIsNotAFailure(t *testing.T) {
+	for name, tc := range map[string]struct{ answers, pullWait time.Duration }{
+		"answers after the HTTP client's timeout": {150 * time.Millisecond, 0},
+		"never answers": {time.Hour, 50 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ps := fakepubsub.New(t)
+			ps.PollWait = tc.answers
+			c := ps.Client()
+			c.HTTP = &http.Client{Timeout: 50 * time.Millisecond}
+			c.PullWait = tc.pullWait
+			if msgs, err := c.Pull(t.Context(), "projects/p/subscriptions/s"); err != nil || len(msgs) != 0 {
+				t.Fatalf("Pull = %v, %v", msgs, err)
+			}
+		})
+	}
+}
+
+type tokenFunc func() (*oauth2.Token, error)
+
+func (f tokenFunc) Token() (*oauth2.Token, error) { return f() }
+
+// Only the pull itself may go unanswered: these never reached the subscription.
+func TestPullStillFailsWithoutATokenOrWhenStopped(t *testing.T) {
+	ps := fakepubsub.New(t)
+	ps.PollWait = time.Hour
+	c := ps.Client()
+	c.TokenSource = tokenFunc(func() (*oauth2.Token, error) { return nil, context.DeadlineExceeded })
+	if _, err := c.Pull(t.Context(), "projects/p/subscriptions/s"); err == nil {
+		t.Fatal("a token timeout counted as an empty pull")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := ps.Client().Pull(ctx, "projects/p/subscriptions/s"); err == nil {
+		t.Fatal("a stopped pull counted as an empty one")
+	}
+}

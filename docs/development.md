@@ -50,7 +50,7 @@ test that compares the two schemas. CI sets it, with PostgreSQL 18.
 | Sender, subject, automatic replies and odd headers | `internal/gmail/headers_test.go`, `internal/detector/details_test.go` |
 | Accounts and identities kept apart | `internal/detector/accounts_test.go`, `internal/store/store_test.go` |
 | Retries against Gmail and backoff after failed polls | `internal/detector/retry_test.go` |
-| Gmail watch registration, renewal, expiry warnings, Pub/Sub hints and fallback catch-ups | `internal/gmail/watch_test.go`, `internal/pubsub/pubsub_test.go`, `internal/detector/push_test.go`, `cmd/gna/pubsub_test.go` |
+| Gmail watch registration, retries, renewal, expiry warnings, Pub/Sub hints, idle and failing pulls, and fallback catch-ups | `internal/gmail/watch_test.go`, `internal/pubsub/pubsub_test.go`, `internal/detector/push_test.go`, `cmd/gna/pubsub_test.go` |
 | Starting, stopping and pausing subscriptions | `internal/watch/manager_test.go` |
 | Consent, grant checks and revoked tokens | `internal/connector/google_test.go`, `internal/oauth/oauth_test.go` |
 | Encryption of stored secrets | `internal/secret/secret_test.go`, `internal/store/store_test.go` |

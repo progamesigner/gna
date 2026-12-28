@@ -19,16 +19,21 @@ import (
 // serving is a manager over the harness's real pipeline, as one run of serve.
 type serving struct {
 	*harness
-	m *watch.Manager
+	m       *watch.Manager
+	watches *gmail.WatchKeeper // another pipeline replaces the app's
 }
 
 func (h *harness) serve() *serving {
 	m, _ := h.a.pipeline()
 	h.t.Cleanup(m.StopAll)
-	return &serving{h, m}
+	return &serving{h, m, h.a.watches}
 }
 
-func (s *serving) reload() { s.m.Reload(s.t.Context()) }
+// reload reloads once and waits for the watch registrations it started.
+func (s *serving) reload() {
+	s.m.Reload(s.t.Context())
+	s.watches.Wait()
+}
 
 // tick polls once and returns the error, if any.
 func (s *serving) tick() error {

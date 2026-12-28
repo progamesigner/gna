@@ -153,6 +153,28 @@ func (a *app) clock() time.Time {
 	return time.Now().UTC()
 }
 
+// noticePushFailure leaves each account one notice once pulls have failed for as long as an
+// outage takes, and allows the next one when a pull works again.
+func (a *app) noticePushFailure(ctx context.Context, h pubsub.Health, accounts []gmail.WatchAccount) {
+	if h.Working {
+		if err := a.db.ClearPushFailed(ctx); err != nil {
+			a.log.Error("cannot clear pubsub failure", "error", err)
+		}
+		return
+	}
+	if h.Err == nil || time.Since(h.FailingSince) < cmp.Or(a.db.OutageAfter, store.DefaultOutageAfter) {
+		return
+	}
+	detail := fmt.Sprintf("Gmail Pub/Sub has failed since %s, so new mail waits for the next poll; "+
+		"check the subscription and service account in `gna gmail pubsub show`: %s",
+		h.FailingSince.UTC().Format(time.RFC3339), strings.Join(strings.Fields(h.Err.Error()), " "))
+	for _, acct := range accounts {
+		if _, err := a.db.NotifyGmailWatch(ctx, acct.ConnectorID, time.Time{}, store.NoticePushFailed, detail, a.clock()); err != nil {
+			a.log.Error("cannot record pubsub notice", "connector_id", acct.ConnectorID, "error", err)
+		}
+	}
+}
+
 func gmailWatchAccounts(subs []subscription.Subscription) []gmail.WatchAccount {
 	byConnector := map[int64]*gmail.WatchAccount{}
 	for _, s := range subs {

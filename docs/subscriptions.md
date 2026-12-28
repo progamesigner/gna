@@ -98,6 +98,23 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
   each watch notice and its marker in one transaction, so a restart does not
   write it twice. Renewal clears the error and resets the alert state once the
   new expiration is past the warning window.
+- If Gmail refuses a registration or renewal, `serve` tries again at a later
+  reload. The wait starts at `GNA_BACKOFF_BASE` and doubles up to
+  `GNA_BACKOFF_MAX`, so after you fix the cause it can take that long until the
+  next try. Restarting `serve` tries at once. Registration runs beside the
+  reloads, but one account at a time: an account that Gmail does not answer for
+  can delay the registration of the others by several minutes. It delays no
+  polling.
+- If pulling from Pub/Sub keeps failing for as long as the
+  [outage threshold](health.md#what-counts-as-an-outage), Gná writes one
+  `push_failed` notice for each account with a Gmail watch. The next one can
+  only follow after a pull has worked again. The time starts again when `serve`
+  restarts. Until then the failure is only in the log of `serve`; `gna status`
+  and `gna health` do not show it.
+- A pull that gets no answer for 90 seconds counts as a pull without messages,
+  because Pub/Sub holds a pull open while there are none. Gná therefore does
+  not notice a Pub/Sub that accepts connections and never answers. Polling
+  still catches the mail.
 - Push notifications are hints only. Gná still reads Gmail history from its
   durable cursor, deduplicates reported messages and keeps polling every
   `GNA_POLL_INTERVAL` as a fallback. If push stops or misses mail, fallback
@@ -205,7 +222,7 @@ only read.
 An event's status is `shadow` (recorded in Shadow mode, or cancelled by
 archiving), `pending` (waiting to be sent) or `delivered`. A notice is one of
 `subscription_paused`, `cursor_expired`, `connector_revoked`,
-`watch_expiring`, `watch_expired` and `watch_failed`.
+`watch_expiring`, `watch_expired`, `watch_failed` and `push_failed`.
 
 `events` also shows the sender, subject, automatic reply and received time.
 [`gna health`](health.md) shows when polling worked over a period.

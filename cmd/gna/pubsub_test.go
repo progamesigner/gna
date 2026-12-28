@@ -3,12 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/progamesigner/gna/internal/connector"
 	"github.com/progamesigner/gna/internal/fakepubsub"
+	"github.com/progamesigner/gna/internal/gmail"
+	"github.com/progamesigner/gna/internal/oauth"
 	"github.com/progamesigner/gna/internal/pubsub"
 	"github.com/progamesigner/gna/internal/store"
 	"github.com/progamesigner/gna/internal/storetest"
@@ -199,6 +209,7 @@ func TestEndToEndWatchRenewalExpiryWarningAndFallbackPolling(t *testing.T) {
 
 		// Re-enable watch renewal: watch recovers to ok and clears last error.
 		h.gmail.FailWatch(0)
+		now = now.Add(time.Minute)
 		recoveredExp := now.Add(7 * 24 * time.Hour)
 		h.gmail.SetWatchExpiration(recoveredExp)
 		s.reload()
@@ -207,5 +218,164 @@ func TestEndToEndWatchRenewalExpiryWarningAndFallbackPolling(t *testing.T) {
 		if strings.Contains(statusOut, "HTTP 403") {
 			t.Fatalf("recovered status still shows error:\n%s", statusOut)
 		}
+	})
+}
+
+// configurePubSub stores Pub/Sub settings and serves them from ps.
+func (h *harness) configurePubSub(ps *fakepubsub.Server) {
+	h.t.Helper()
+	h.a.pubsubClient = func(context.Context, pubsub.Config) (*pubsub.Client, error) { return ps.Client(), nil }
+	sa := fakepubsub.ServiceAccountJSON(h.t, "gna-pull@test-proj.iam.gserviceaccount.com")
+	h.run(false, func(b *bytes.Buffer) error {
+		return h.a.gmailPubSub(h.t.Context(), []string{"set", "--topic", "projects/test-proj/topics/gna-gmail",
+			"--subscription", "projects/test-proj/subscriptions/gna-pull"}, strings.NewReader(sa), b)
+	})
+}
+
+func TestFailedWatchIsRetriedAtGrowingIntervals(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		h := newHarness(t, dsn)
+		h.a.cfg.BackoffBase, h.a.cfg.BackoffMax = time.Minute, 5*time.Minute
+		now := time.Now().UTC().Truncate(time.Second)
+		h.a.now = func() time.Time { return now }
+		h.configurePubSub(fakepubsub.New(t))
+		h.gmail.FailWatch(403)
+
+		s := h.serve()
+		var at []int
+		for minute := range 30 {
+			before := h.gmail.WatchAttempts()
+			s.reload()
+			if h.gmail.WatchAttempts() > before {
+				at = append(at, minute)
+			}
+			now = now.Add(time.Minute)
+		}
+		// Waits of 1, 2, 4, 5, 5... minutes, each up to a fifth longer.
+		if len(at) < 6 || len(at) > 9 || at[1] > 2 {
+			t.Fatalf("attempts at minutes %v of 30", at)
+		}
+
+		h.gmail.FailWatch(0)
+		now = now.Add(6 * time.Minute)
+		s.reload()
+		if len(h.gmail.WatchCalls()) != 1 {
+			t.Fatal("not registered once Gmail accepts it")
+		}
+	})
+}
+
+// While one registration hangs, reloads still start new subscriptions.
+func TestHungWatchDoesNotHoldUpReload(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		h := newHarness(t, dsn)
+		var watches atomic.Int32
+		release := make(chan struct{})
+		target, _ := url.Parse(h.gmail.URL)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/watch") {
+				watches.Add(1)
+				<-release
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(sync.OnceFunc(func() { close(release) }))
+		h.a.gmailURL = srv.URL
+		h.configurePubSub(fakepubsub.New(t))
+
+		s := h.serve()
+		reload := func() {
+			t.Helper()
+			done := make(chan struct{})
+			go func() { s.m.Reload(t.Context()); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("reload waits for the hung registration")
+			}
+		}
+		reload()
+		for start := time.Now(); watches.Load() == 0; time.Sleep(5 * time.Millisecond) {
+			if time.Since(start) > 3*time.Second {
+				t.Fatal("no registration")
+			}
+		}
+		storetest.Subscription(t, h.a.db, "personal", "later", "me@example.com", "Label_later", "gmail-later")
+		reload()
+		if s.m.Worker("personal", "later") == nil {
+			t.Fatal("new subscription not started")
+		}
+		if n := watches.Load(); n != 1 {
+			t.Fatalf("%d registrations at once", n)
+		}
+	})
+}
+
+func TestPersistentPushFailureLeavesOneNoticePerAccount(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		h := newHarness(t, dsn)
+		ctx := t.Context()
+		if _, err := h.a.db.PutConnector(ctx, "company", connector.KindGoogle, "work@example.com",
+			[]string{gmail.ScopeMetadata}, oauth.Grant{RefreshToken: h.gmail.RefreshToken}); err != nil {
+			t.Fatal(err)
+		}
+		storetest.Subscription(t, h.a.db, "company", "inbox", "work@example.com", "INBOX", "gmail-inbox")
+		ps := fakepubsub.New(t)
+		ps.PollWait = 5 * time.Millisecond
+		ps.FailPull(403)
+		h.configurePubSub(ps)
+
+		// settle reloads for a while and returns each identity's push_failed notices.
+		settle := func(s *serving) (personal, company int) {
+			t.Helper()
+			for range 15 {
+				s.reload()
+				time.Sleep(10 * time.Millisecond)
+			}
+			count := func(identity, account string) int {
+				out := h.run(false, func(b *bytes.Buffer) error {
+					return h.a.notices(ctx, []string{"--identity", identity}, b)
+				})
+				if n := strings.Count(out, store.NoticePushFailed); n != strings.Count(out, "google:"+account) {
+					t.Fatalf("%s notices:\n%s", identity, out)
+				} else {
+					return n
+				}
+				return 0
+			}
+			return count("personal", "me@example.com"), count("company", "work@example.com")
+		}
+		want := func(what string, s *serving, n int) {
+			t.Helper()
+			if p, c := settle(s); p != n || c != n {
+				t.Fatalf("%s: %d and %d notices, want %d each", what, p, c, n)
+			}
+		}
+
+		h.a.db.OutageAfter = time.Hour
+		s := h.serve()
+		want("a short failure", s, 0)
+		h.a.db.OutageAfter = 50 * time.Millisecond
+		want("a long failure", s, 1)
+		s.m.StopAll()
+		s = h.serve()
+		want("after a restart", s, 1)
+
+		ps.FailPull(0)
+		want("working again", s, 1)
+		ps.FailPull(403)
+		want("a second failure", s, 2)
+		s.m.StopAll()
+
+		// A client that cannot even start is a failure too.
+		ps.FailPull(0)
+		s = h.serve()
+		want("working again", s, 2)
+		s.m.StopAll()
+		h.a.pubsubClient = func(context.Context, pubsub.Config) (*pubsub.Client, error) { return nil, errors.New("bad key") }
+		s = h.serve()
+		want("no client", s, 3)
 	})
 }

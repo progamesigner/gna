@@ -165,6 +165,8 @@ type app struct {
 	pubsubClient      func(context.Context, pubsub.Config) (*pubsub.Client, error)
 	now               func() time.Time
 	pauseWatchRenewal bool
+	// watches is set by pipeline, so that tests can wait for its registrations.
+	watches *gmail.WatchKeeper
 }
 
 func open(ctx context.Context) (*app, error) {
@@ -224,10 +226,12 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 		Store:        a.db,
 		RenewBefore:  a.watchRenewBefore(),
 		WarnBefore:   a.watchWarnBefore(),
+		Backoff:      backoff.Delay,
 		Now:          a.clock,
 		Log:          a.log,
 		PauseRenewal: a.pauseWatchRenewal,
 	}
+	a.watches = keeper
 	m := &watch.Manager{
 		FilterKeys: filterKeys(sources),
 		Check: func(ctx context.Context, sub subscription.Subscription) error {
@@ -257,6 +261,7 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 		err := a.db.Credential(ctx, pubsub.CredentialName, &psCfg)
 		if errors.Is(err, store.ErrNotFound) {
 			runner.Reconcile(ctx, nil)
+			keeper.Stop()
 			return
 		}
 		if err != nil {
@@ -264,9 +269,14 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 			return
 		}
 		runner.Reconcile(ctx, &psCfg)
-		keeper.Sync(ctx, psCfg.Topic, gmailWatchAccounts(p.Running()), p.PausedConnectorIDs())
+		accounts := gmailWatchAccounts(p.Running())
+		a.noticePushFailure(ctx, runner.Health(), accounts)
+		keeper.Start(ctx, psCfg.Topic, accounts, p.PausedConnectorIDs())
 	}
-	m.OnStop = runner.Stop
+	m.OnStop = func() {
+		runner.Stop()
+		keeper.Stop()
+	}
 	return m, d
 }
 

@@ -223,7 +223,8 @@ func (s *Store) RecordGmailWatchError(ctx context.Context, connectorID int64, to
 
 // NotifyGmailWatch marks the watch's alert column and inserts the matching notice in one
 // transaction, only if the watch still has expectedExpiresAt and has not yet been notified
-// for that stage. It returns true when a notice was recorded.
+// for that stage. A push_failed notice ignores the expiration. It returns true when a
+// notice was recorded.
 func (s *Store) NotifyGmailWatch(ctx context.Context, connectorID int64, expectedExpiresAt time.Time, kind, detail string, at time.Time) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -258,6 +259,10 @@ func (s *Store) NotifyGmailWatch(ctx context.Context, connectorID int64, expecte
 			UPDATE gmail_watch SET expired_notified_at = ?, warned_at = COALESCE(warned_at, ?), updated_at = ?
 			WHERE connector_id = ? AND expires_at IS NULL AND expired_notified_at IS NULL`,
 			ts, ts, ts, connectorID)
+	case NoticePushFailed:
+		updated, err = s.exec(ctx, tx, `
+			UPDATE gmail_watch SET push_failed_at = ?, updated_at = ? WHERE connector_id = ? AND push_failed_at IS NULL`,
+			ts, ts, connectorID)
 	default:
 		return false, fmt.Errorf("store: unsupported watch notice kind %q", kind)
 	}
@@ -276,6 +281,13 @@ func (s *Store) NotifyGmailWatch(ctx context.Context, connectorID int64, expecte
 	}
 	s.logNotice(n)
 	return true, nil
+}
+
+// ClearPushFailed lets the next push failure leave a notice again.
+func (s *Store) ClearPushFailed(ctx context.Context) error {
+	_, err := s.exec(ctx, s.db, `UPDATE gmail_watch SET push_failed_at = NULL, updated_at = ? WHERE push_failed_at IS NOT NULL`,
+		s.ts(time.Now()))
+	return err
 }
 
 // DeleteGmailWatch removes the stored watch row for connectorID.

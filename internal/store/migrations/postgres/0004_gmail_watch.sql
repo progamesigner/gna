@@ -11,6 +11,7 @@ CREATE TABLE gmail_watch (
 	last_error_at timestamptz,
 	warned_at timestamptz,
 	expired_notified_at timestamptz,
+	push_failed_at timestamptz,
 	created_at timestamptz NOT NULL DEFAULT now(),
 	updated_at timestamptz NOT NULL DEFAULT now(),
 	CONSTRAINT gmail_watch_connector_id_key UNIQUE (connector_id),
@@ -27,13 +28,13 @@ CREATE TABLE reconcile_catchup (
 );
 CREATE INDEX reconcile_catchup_subscription_id_recorded_at_idx ON reconcile_catchup (subscription_id, recorded_at);
 
--- Allow connector-scoped notices for Gmail watch warnings, expiry and registration failure.
+-- Allow connector-scoped notices for Gmail watches and for failing Pub/Sub pulls.
 ALTER TABLE notice DROP CONSTRAINT notice_kind_check;
 ALTER TABLE notice DROP CONSTRAINT notice_subject_check;
 ALTER TABLE notice ADD CONSTRAINT notice_kind_check CHECK (
-	kind IN ('subscription_paused', 'cursor_expired', 'connector_revoked', 'watch_expiring', 'watch_expired', 'watch_failed')
+	kind IN ('subscription_paused', 'cursor_expired', 'connector_revoked', 'watch_expiring', 'watch_expired', 'watch_failed', 'push_failed')
 );
 ALTER TABLE notice ADD CONSTRAINT notice_subject_check CHECK (
-	(kind IN ('connector_revoked', 'watch_expiring', 'watch_expired', 'watch_failed') AND connector_id IS NOT NULL AND subscription_id IS NULL) OR
+	(kind IN ('connector_revoked', 'watch_expiring', 'watch_expired', 'watch_failed', 'push_failed') AND connector_id IS NOT NULL AND subscription_id IS NULL) OR
 	(kind IN ('subscription_paused', 'cursor_expired') AND subscription_id IS NOT NULL AND connector_id IS NULL)
 );

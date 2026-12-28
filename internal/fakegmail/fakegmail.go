@@ -79,6 +79,7 @@ type Server struct {
 	watchExpiration time.Time
 	watchStatus     int
 	watchCalls      []WatchCall
+	watchAttempts   int
 	watchLabels     []string
 	watchExpiresAt  time.Time
 	pushPaused      bool
@@ -202,6 +203,13 @@ func (s *Server) FailWatch(status int) {
 	s.mu.Lock()
 	s.watchStatus = status
 	s.mu.Unlock()
+}
+
+// WatchAttempts counts every users.watch request, including the refused ones.
+func (s *Server) WatchAttempts() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.watchAttempts
 }
 
 // WatchCalls returns a copy of all users.watch calls received so far.
@@ -352,6 +360,7 @@ func (s *Server) userinfo(w http.ResponseWriter) {
 }
 
 func (s *Server) watch(w http.ResponseWriter, r *http.Request) {
+	s.watchAttempts++
 	if s.watchStatus != 0 {
 		reply(w, s.watchStatus, map[string]any{"error": map[string]any{"code": s.watchStatus, "message": "watch failed"}})
 		return

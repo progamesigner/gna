@@ -118,7 +118,7 @@ and how Gná retries.
 ```sh
 gna status                   # cursors, event counts per status, sinks, connectors
 gna events --limit 20        # the newest events, with delivery attempts and errors
-gna notices                  # paused subscriptions, expired cursors, revoked connectors, watch alerts
+gna notices                  # paused subscriptions, expired cursors, revoked connectors, watch and push alerts
 gna health                   # how much of the last 7 days was polled, and every gap
 gna subscription check       # what serve would run, and where each event would go
 gna poll --once --dry-run    # reads Gmail once and lists what a poll would record

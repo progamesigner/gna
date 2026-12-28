@@ -27,14 +27,26 @@ type WatchKeeper struct {
 	Store       *store.Store
 	RenewBefore time.Duration
 	WarnBefore  time.Duration
-	RetryAfter  time.Duration
-	Now         func() time.Time
-	Log         *slog.Logger
+	// Backoff is the wait after so many failed registrations in a row; nil retries at once.
+	Backoff func(failures int) time.Duration
+	Now     func() time.Time
+	Log     *slog.Logger
 	// PauseRenewal skips users.watch calls while still checking expiry (used in tests).
 	PauseRenewal bool
 
-	mu        sync.Mutex
-	nextRetry map[int64]time.Time
+	mu      sync.Mutex
+	retries map[int64]retry
+	active  *syncRun
+}
+
+type retry struct {
+	failures int
+	at       time.Time
+}
+
+type syncRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func (k *WatchKeeper) now() time.Time {
@@ -44,31 +56,71 @@ func (k *WatchKeeper) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (k *WatchKeeper) canRetry(connectorID int64, now time.Time) bool {
-	if k.RetryAfter <= 0 {
-		return true
-	}
+// Start runs Sync in the background, unless the last one is still running: Gmail can take
+// minutes to refuse a registration, and the caller has subscriptions to look after.
+func (k *WatchKeeper) Start(ctx context.Context, topic string, active []WatchAccount, pausedConnectors map[int64]bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	until, ok := k.nextRetry[connectorID]
-	return !ok || !now.Before(until)
+	if k.active != nil {
+		select {
+		case <-k.active.done:
+		default:
+			return
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	run := &syncRun{cancel: cancel, done: make(chan struct{})}
+	k.active = run
+	go func() {
+		defer close(run.done)
+		defer cancel()
+		k.Sync(ctx, topic, active, pausedConnectors)
+	}()
+}
+
+// Wait returns once the Sync that Start began is over.
+func (k *WatchKeeper) Wait() {
+	k.mu.Lock()
+	run := k.active
+	k.mu.Unlock()
+	if run != nil {
+		<-run.done
+	}
+}
+
+// Stop cancels the Sync that Start began and waits for it.
+func (k *WatchKeeper) Stop() {
+	k.mu.Lock()
+	run := k.active
+	k.mu.Unlock()
+	if run != nil {
+		run.cancel()
+		<-run.done
+	}
+}
+
+func (k *WatchKeeper) canRetry(connectorID int64, now time.Time) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return !now.Before(k.retries[connectorID].at)
 }
 
 func (k *WatchKeeper) deferRetry(connectorID int64, now time.Time) {
-	if k.RetryAfter <= 0 {
+	if k.Backoff == nil {
 		return
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.nextRetry == nil {
-		k.nextRetry = map[int64]time.Time{}
+	if k.retries == nil {
+		k.retries = map[int64]retry{}
 	}
-	k.nextRetry[connectorID] = now.Add(k.RetryAfter)
+	n := k.retries[connectorID].failures + 1
+	k.retries[connectorID] = retry{failures: n, at: now.Add(k.Backoff(n))}
 }
 
 func (k *WatchKeeper) clearRetry(connectorID int64) {
 	k.mu.Lock()
-	delete(k.nextRetry, connectorID)
+	delete(k.retries, connectorID)
 	k.mu.Unlock()
 }
 
@@ -84,6 +136,9 @@ func (k *WatchKeeper) Sync(ctx context.Context, topic string, active []WatchAcco
 	for _, a := range active {
 		activeSet[a.ConnectorID] = true
 		k.syncOne(ctx, topic, a, now)
+		if ctx.Err() != nil {
+			return
+		}
 	}
 	existing, err := k.Store.GmailWatches(ctx, "")
 	if err != nil {
@@ -116,6 +171,9 @@ func (k *WatchKeeper) syncOne(ctx context.Context, topic string, a WatchAccount,
 
 	if needsRenew && !k.PauseRenewal && k.canRetry(a.ConnectorID, now) {
 		res, err := k.Client(a.Account).Watch(ctx, topic, labels)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			k.deferRetry(a.ConnectorID, now)
 			k.Log.Warn("gmail watch renewal failed", "connector", ref, "error", err)
