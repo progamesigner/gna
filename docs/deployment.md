@@ -102,12 +102,15 @@ rm -f gna.db gna.db-wal gna.db-shm
 cp -a gna-before-0.3.0/gna.db* .
 ```
 
-For PostgreSQL, restore into an empty database:
+For PostgreSQL, restore into an empty database. Run this as an administrator,
+such as `postgres`, and replace `ROLE` with the user in `GNA_DATABASE_URL`.
+Otherwise the tables belong to the administrator and Gná stops with
+`permission denied for schema public`:
 
 ```sh
 dropdb gna
-createdb gna
-pg_restore --no-owner --dbname=gna gna-before-0.3.0.dump
+createdb -O ROLE gna
+pg_restore --no-owner --role=ROLE --dbname=gna gna-before-0.3.0.dump
 ```
 
 Whatever Gná recorded after the backup is lost, including events, outages and
@@ -147,12 +150,13 @@ than the outage threshold, the upgrade itself shows up as an outage.
 
 To go back to 0.1.2, stop `serve` and restore the backup. For SQLite, delete
 `gna.db`, `gna.db-wal` and `gna.db-shm`, then copy the files back. For
-PostgreSQL, restore into an empty database:
+PostgreSQL, restore into an empty database as an administrator. `ROLE` is the
+user in `GNA_DATABASE_URL`:
 
 ```sh
 dropdb gna
-createdb gna
-pg_restore --no-owner --dbname=gna gna-before-0.2.0.dump
+createdb -O ROLE gna
+pg_restore --no-owner --role=ROLE --dbname=gna gna-before-0.2.0.dump
 ```
 
 Whatever Gná recorded after the backup is lost, including events, outages and
