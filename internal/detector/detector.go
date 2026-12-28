@@ -4,6 +4,7 @@
 package detector
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +22,12 @@ import (
 type Sink interface {
 	Deliver(context.Context, store.Event) error
 }
+
+// ErrUnavailable marks a delivery error that would meet the sink's other events too.
+var ErrUnavailable = errors.New("sink unavailable")
+
+// deliverFor is the default for Detector.DeliverFor.
+const deliverFor = time.Minute
 
 // Trigger says what started a tick: a periodic fallback poll or a push notification hint.
 type Trigger string
@@ -55,6 +62,8 @@ type Detector struct {
 	// PushActive reports whether push notifications are configured for sub. When true,
 	// newly recorded items on a periodic fallback poll count as reconciliation catch-ups.
 	PushActive func(ctx context.Context, sub subscription.Subscription) (bool, error)
+	// DeliverFor limits how long a tick starts deliveries for one trigger; zero means a minute.
+	DeliverFor time.Duration
 	Log        *slog.Logger
 }
 
@@ -73,7 +82,8 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	if err != nil {
 		return Outcome{}, fmt.Errorf("load sink: %w", err)
 	}
-	d.deliverPending(ctx, sinks, sub)
+	// Deferred: a slow sink never delays the read, and a failed read never skips delivery.
+	defer d.deliverPending(ctx, sinks, sub)
 
 	cursor, err := d.cursor(ctx, sub)
 	if err != nil {
@@ -114,7 +124,6 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 			"identity", e.Identity, "subscription", e.Subscription, "source", e.Source, "account", e.Account,
 			"object_id", e.ObjectID, "item_ids", e.ItemIDs, "position", e.Position, "status", e.Status)
 	}
-	d.deliverPending(ctx, sinks, sub)
 	return Outcome{Events: len(events)}, nil
 }
 
@@ -185,16 +194,21 @@ func (d *Detector) sinks() sinkFunc {
 
 // Each pending event goes to the sink of the trigger it was recorded for. Delivery
 // failures never block detection; the event stays pending for the next tick. After a
-// sink gives no answer at all, its other events wait too instead of timing out in turn.
+// sink is unavailable or gives no answer at all, its other events wait too instead of
+// failing in turn. The next poll waits for this, so each trigger stops after DeliverFor.
 func (d *Detector) deliverPending(ctx context.Context, sinks sinkFunc, sub subscription.Subscription) {
+	if ctx.Err() != nil {
+		return
+	}
 	events, err := d.Store.PendingEvents(ctx, sub.ID)
 	if err != nil {
 		d.Log.Warn("cannot read pending events", "subscription", sub.Key(), "error", err)
 		return
 	}
-	silent := map[string]bool{}
+	stop := map[string]time.Time{} // when each trigger's turn ends, once it began
 	for _, e := range events {
-		if silent[e.Trigger] {
+		end, began := stop[e.Trigger]
+		if began && !time.Now().Before(end) {
 			continue
 		}
 		sink, err := sinks(ctx, e.Identity, e.Trigger)
@@ -210,10 +224,15 @@ func (d *Detector) deliverPending(ctx context.Context, sinks sinkFunc, sub subsc
 			}
 			continue
 		}
+		if !began {
+			stop[e.Trigger] = time.Now().Add(cmp.Or(d.DeliverFor, deliverFor))
+		}
 		if err := sink.Deliver(ctx, e); err != nil {
 			d.Log.Warn("delivery failed", "event", e.ID, "error", err)
 			var noAnswer net.Error
-			silent[e.Trigger] = errors.As(err, &noAnswer)
+			if errors.As(err, &noAnswer) || errors.Is(err, ErrUnavailable) {
+				stop[e.Trigger] = time.Time{}
+			}
 			err = d.Store.MarkFailed(ctx, e.ID, err)
 		} else {
 			err = d.Store.MarkDelivered(ctx, e.ID)

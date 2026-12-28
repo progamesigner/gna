@@ -121,8 +121,11 @@ func (s *Sink) Deliver(ctx context.Context, e store.Event) error {
 	}
 	defer res.Body.Close()
 	_, _ = io.Copy(io.Discard, res.Body)
-	if res.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("huginn: HTTP %d", res.StatusCode)
+	switch res.StatusCode {
+	case http.StatusAccepted:
+		return nil
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return fmt.Errorf("huginn: HTTP %d: %w", res.StatusCode, detector.ErrUnavailable)
 	}
-	return nil
+	return fmt.Errorf("huginn: HTTP %d", res.StatusCode)
 }

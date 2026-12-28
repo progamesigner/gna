@@ -89,18 +89,28 @@ address where Huginn itself answers. After any other answer, or none within 60
 seconds, the event stays `pending`. Gná counts the attempt and keeps the
 error, and both appear in `gna events`.
 
-Gná tries pending events again at every poll of their subscription, with the
+Gná tries pending events again after every poll of their subscription, with the
 same `Idempotency-Key` and no limit on attempts. Huginn can receive the same
 event more than once, for example when its answer was lost, and the key is how
 it tells them apart.
 
-A delivery that fails does not hold detection back. Gná keeps recording new
-events while Huginn is down and sends them in order once it answers.
+Gná reads Gmail first and then sends, each event at most once per poll. It
+keeps recording new events while Huginn is down and sends them in order once it
+answers.
 
-When a request gets no answer at all, the subscription's other events for that
-trigger wait for the next try, so that a Huginn that hangs does not cost one
-timeout per event. An event that makes Huginn hang every time therefore holds
-back the ones after it.
+When a request gets no answer at all, or the answer 429, 502, 503 or 504, the
+subscription's other events for that trigger wait for the next poll, so that a
+Huginn that hangs or is overloaded does not get one request per event. An event
+that causes this every time therefore holds back the ones after it. After any
+other answer Gná goes on with the next event.
+
+A subscription polls again only after its sending is done. So that a slow
+Huginn cannot put that off for long, Gná starts no further request for a
+trigger a minute after its first one. With the 60 seconds that the last one may
+take, sending delays the next poll by about two minutes at most, or by that
+much per trigger while events for an earlier trigger are still pending. The
+events that are left wait for that poll, so a long queue drains slowly while
+Huginn is slow.
 
 Pending events wait while their subscription is disabled or paused, because
 nothing polls it. Archiving the subscription cancels them. If you change a

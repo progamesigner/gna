@@ -173,7 +173,7 @@ func TestOnlyHuginnsAnswerCountsAsDelivered(t *testing.T) {
 	})
 }
 
-// A Huginn that never answers costs one timeout before the source is read, not one per event.
+// A Huginn that never answers costs a tick one timeout, after the source was read.
 func TestHungSinkDoesNotDelayDetection(t *testing.T) {
 	each(t, func(e *env) {
 		t := e.t
@@ -200,8 +200,8 @@ func TestHungSinkDoesNotDelayDetection(t *testing.T) {
 		gm.Client = func(account string) *gmail.Client { before = sends.Load(); return client(account) }
 		e.d.Sources = map[string]source.Source{"gmail": &gm}
 		e.tick(events(0))
-		if before != 1 {
-			t.Fatalf("%d sends timed out before Gmail was read", before)
+		if n := sends.Load(); before != 0 || n != 1 {
+			t.Fatalf("%d sends timed out before Gmail was read, %d in all; want 0 and 1", before, n)
 		}
 
 		// Nothing is given up: every event arrives once Huginn answers.

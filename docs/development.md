@@ -44,6 +44,7 @@ test that compares the two schemas. CI sets it, with PostgreSQL 18.
 |---|---|
 | What is reported, once, across restarts, replays and resyncs | `internal/detector/acceptance_test.go` |
 | Shadow mode, delivery, retries and which sink an event goes to | `internal/detector/huginn_test.go` |
+| A Huginn that is slow or overloaded | `internal/detector/slow_sink_test.go` |
 | Outages: when one starts and ends, and its causes | `internal/store/outage_test.go`, `cmd/gna/health_test.go` |
 | A clock that goes back, health while polls go on, and the order of changes | `internal/store/clock_test.go`, `cmd/gna/health_property_test.go` |
 | Sender, subject, automatic replies and odd headers | `internal/gmail/headers_test.go`, `internal/detector/details_test.go` |
@@ -60,9 +61,9 @@ test that compares the two schemas. CI sets it, with PostgreSQL 18.
 
 `watch.Manager` reads the active subscriptions at every reload and keeps one
 `watch.Worker` for each. A worker calls `detector.Tick` every poll interval.
-A tick sends the pending events, asks the subscription's `source.Source` what
-changed since the cursor, has `store.Record` write the new events and the new
-cursor in one transaction, and sends pending events again.
+A tick asks the subscription's `source.Source` what changed since the cursor,
+has `store.Record` write the new events and the new cursor in one transaction,
+and then sends the pending events, also when the source could not be read.
 
 That transaction also ends the subscription's open outage, or records the gap
 since the last poll. Outages are opened by `watch.Manager`, which asks
