@@ -20,8 +20,8 @@ database and set with `gna` commands.
 | `GNA_POLL_INTERVAL` | `5m` | How often each subscription is polled. Above `5m` it also raises the [outage threshold](health.md#what-counts-as-an-outage) |
 | `GNA_RELOAD_INTERVAL` | `1m` | How often `serve` reads subscriptions and connectors again |
 | `GNA_RESYNC_SKEW` | `5m` | How far before the last successful poll a [resync](subscriptions.md#when-gmail-no-longer-has-the-history) still reports mail |
-| `GNA_BACKOFF_BASE` | `1s` | The wait after a first failed poll or pull. It doubles with each further failure |
-| `GNA_BACKOFF_MAX` | `5m` | The longest wait between failed polls or pulls |
+| `GNA_BACKOFF_BASE` | `1s` | The wait after a first failed poll, pull or `watch` registration. It doubles with each further failure |
+| `GNA_BACKOFF_MAX` | `5m` | The longest wait between failed polls, pulls or `watch` registrations |
 | `GNA_WATCH_RENEW_BEFORE` | `48h` | Renew a Gmail `watch` when this much time or less remains before expiry |
 | `GNA_WATCH_WARN_BEFORE` | `24h` | Warn before a Gmail `watch` expires. Must be shorter than `GNA_WATCH_RENEW_BEFORE` |
 
@@ -62,6 +62,59 @@ event keys contain the subscription's id, so 0.1.0 would report the mail since
 the backup again under its old keys, and Huginn would start a second run for
 it. Stop `serve` and start 0.1.0 on the same database instead. Both versions
 use the same tables.
+
+### Upgrade to 0.3.0
+
+Version 0.3.0 changes the tables the first time any of its commands opens the
+database. After that, version 0.2.0 stops with `database schema is version 4,
+newer than this gna knows (2)`. The only way back is a backup from before the
+upgrade, so make one first. Version 0.1.2 and earlier can upgrade directly.
+
+1. Stop `gna serve`.
+2. Back up the database. For SQLite, copy the file and, if they exist, the
+   `-wal` and `-shm` files beside it:
+
+   ```sh
+   mkdir gna-before-0.3.0
+   cp -a gna.db* gna-before-0.3.0/
+   ```
+
+   For PostgreSQL, `gna` here is the database's name:
+
+   ```sh
+   pg_dump --format=custom --file=gna-before-0.3.0.dump gna
+   ```
+
+3. Start version 0.3.0, then check it with `gna subscription check` and
+   `gna health`.
+
+Cursors, events and event keys stay as they are, so the upgrade does not
+report old mail again. Gná keeps polling only until you configure
+[Gmail Pub/Sub](subscriptions.md#push-notifications-gmail-watch-and-pubsub).
+
+To go back to 0.2.0, stop `serve` and restore the backup. If you configured
+Pub/Sub, Gmail still publishes to the topic until its `watch` expires, and
+0.2.0 does not read it. For SQLite, delete `gna.db`, `gna.db-wal` and
+`gna.db-shm`, then copy the files back:
+
+```sh
+rm -f gna.db gna.db-wal gna.db-shm
+cp -a gna-before-0.3.0/gna.db* .
+```
+
+For PostgreSQL, restore into an empty database:
+
+```sh
+dropdb gna
+createdb gna
+pg_restore --no-owner --dbname=gna gna-before-0.3.0.dump
+```
+
+Whatever Gná recorded after the backup is lost, including events, outages and
+changes to accounts, subscriptions and sinks. Version 0.2.0 then reads the
+mail since the backup again. In Shadow mode it only records that mail again.
+With a sink it sends those events a second time. They use the same key format,
+so Huginn recognizes the ones whose newest message is the same.
 
 ### Upgrade to 0.2.0
 
