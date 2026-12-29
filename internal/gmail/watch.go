@@ -125,8 +125,8 @@ func (k *WatchKeeper) clearRetry(connectorID int64) {
 }
 
 // Sync reconciles Gmail watches for active accounts against topic, records any expiry
-// warnings or failures once per incident, and drops stale watch rows for connectors that
-// have no active (running or paused) Gmail subscriptions.
+// warnings or failures once per incident, also for paused connectors, which it does not renew,
+// and drops watch rows of connectors without active (running or paused) Gmail subscriptions.
 func (k *WatchKeeper) Sync(ctx context.Context, topic string, active []WatchAccount, pausedConnectors map[int64]bool) {
 	if topic == "" {
 		return
@@ -146,7 +146,11 @@ func (k *WatchKeeper) Sync(ctx context.Context, topic string, active []WatchAcco
 		return
 	}
 	for _, w := range existing {
-		if !activeSet[w.ConnectorID] && !pausedConnectors[w.ConnectorID] {
+		switch {
+		case activeSet[w.ConnectorID]:
+		case pausedConnectors[w.ConnectorID]:
+			k.checkExpiry(ctx, &w, now)
+		default:
 			if err := k.Store.DeleteGmailWatch(ctx, w.ConnectorID); err != nil {
 				k.Log.Warn("cannot delete stale gmail watch", "connector", w.Ref(), "error", err)
 			}

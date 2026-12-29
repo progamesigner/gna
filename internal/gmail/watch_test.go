@@ -459,6 +459,50 @@ func TestWatchKeeperRecordsExpiryOnSuccessfulLateRenewal(t *testing.T) {
 	})
 }
 
+// A paused connector still loses its watch, and that leaves a notice without asking Google.
+func TestPausedWatchExpiryIsReportedWithoutRenewal(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		db := storetest.Open(t, dsn)
+		fg := fakegmail.New(t)
+		ctx := t.Context()
+		c, err := db.PutConnector(ctx, "personal", "google", "me@example.com",
+			[]string{gmail.ScopeMetadata}, map[string]string{"refresh_token": "r"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		exp := now.Add(7 * 24 * time.Hour)
+		fg.SetWatchExpiration(exp)
+		k := &gmail.WatchKeeper{
+			Client: func(string) *gmail.Client { return fg.Client() },
+			Store:  db, RenewBefore: 48 * time.Hour, WarnBefore: 24 * time.Hour,
+			Now: func() time.Time { return now }, Log: storetest.Quiet,
+		}
+		k.Sync(ctx, testTopic, []gmail.WatchAccount{{ConnectorID: c.ID, Identity: "personal",
+			Account: "me@example.com", LabelIDs: []string{"L1"}}}, nil)
+
+		paused := map[int64]bool{c.ID: true}
+		for i, step := range []struct {
+			at   time.Time
+			kind string
+		}{
+			{exp.Add(-12 * time.Hour), store.NoticeWatchExpiring},
+			{exp.Add(time.Minute), store.NoticeWatchExpired},
+		} {
+			now = step.at
+			k.Sync(ctx, testTopic, nil, paused)
+			k.Sync(ctx, testTopic, nil, paused)
+			notices, err := db.Notices(ctx)
+			if err != nil || len(notices) != i+1 || notices[i].Kind != step.kind {
+				t.Fatalf("notices at %s = %+v, %v", step.at, notices, err)
+			}
+		}
+		if n := fg.WatchAttempts(); n != 1 {
+			t.Fatalf("%d watch calls, want only the registration", n)
+		}
+	})
+}
+
 // A registration can take minutes to fail, and the wait starts when it has.
 func TestWatchRetryWaitStartsAtTheFailure(t *testing.T) {
 	storetest.Each(t, func(t *testing.T, dsn string) {

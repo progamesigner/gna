@@ -102,6 +102,8 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
   a failed first registration, even while the old watch still runs. Renewal
   clears the error and resets the alert state once the new expiration is past
   the warning window.
+- While every subscription of an account is paused, Gná does not renew its
+  watch. It still writes the `watch_expiring` and `watch_expired` notices.
 - If Gmail refuses a registration or renewal, `serve` tries again at a later
   reload. The wait starts at `GNA_BACKOFF_BASE` and doubles up to
   `GNA_BACKOFF_MAX`, so after you fix the cause it can take that long until the
