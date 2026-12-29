@@ -226,7 +226,7 @@ func (k *WatchKeeper) checkExpiry(ctx context.Context, w *store.GmailWatch, now 
 			return
 		}
 		kind = store.NoticeWatchExpired
-		detail = fmt.Sprintf("Gmail watch expired at %s; fallback polling continues", w.ExpiresAt.UTC().Format(time.RFC3339))
+		detail = fmt.Sprintf("Gmail watch expired at %s; push hints have stopped", w.ExpiresAt.UTC().Format(time.RFC3339))
 		if w.LastError != "" {
 			detail += " (last error: " + w.LastError + ")"
 		}

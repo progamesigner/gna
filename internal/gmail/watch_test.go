@@ -486,6 +486,9 @@ func TestPausedWatchExpiryIsReportedWithoutRenewal(t *testing.T) {
 			if err != nil || len(notices) != i+1 || notices[i].Kind != step.kind {
 				t.Fatalf("notices at %s = %+v, %v", step.at, notices, err)
 			}
+			if strings.Contains(notices[i].Detail, "polling") {
+				t.Fatalf("notice for a paused account claims polling: %q", notices[i].Detail)
+			}
 		}
 		if n := fg.WatchAttempts(); n != 1 {
 			t.Fatalf("%d watch calls, want only the registration", n)
