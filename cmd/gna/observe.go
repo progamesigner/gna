@@ -10,6 +10,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/progamesigner/gna/internal/gmail"
 	"github.com/progamesigner/gna/internal/pubsub"
 	"github.com/progamesigner/gna/internal/store"
 	"github.com/progamesigner/gna/internal/subscription"
@@ -88,7 +89,6 @@ func (a *app) writeWatches(out io.Writer, watches []store.GmailWatch, includeIde
 		fmt.Fprintln(w, "CONNECTOR\tSTATE\tEXPIRES\tRENEWED\tLAST ERROR")
 	}
 	now := a.clock()
-	warnBefore := a.watchWarnBefore()
 	for _, gw := range watches {
 		exp, ren := "-", "-"
 		if !gw.ExpiresAt.IsZero() {
@@ -98,9 +98,9 @@ func (a *app) writeWatches(out io.Writer, watches []store.GmailWatch, includeIde
 			ren = gw.RenewedAt.UTC().Format(time.RFC3339)
 		}
 		if includeIdentity {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", gw.Ref(), gw.Identity, gw.State(now, warnBefore), exp, ren, oneLine(gw.LastError))
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", gw.Ref(), gw.Identity, gw.State(now, gmail.WatchWarnBefore), exp, ren, oneLine(gw.LastError))
 		} else {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", gw.Ref(), gw.State(now, warnBefore), exp, ren, oneLine(gw.LastError))
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", gw.Ref(), gw.State(now, gmail.WatchWarnBefore), exp, ren, oneLine(gw.LastError))
 		}
 	}
 	return w.Flush()

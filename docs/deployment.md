@@ -22,8 +22,6 @@ database and set with `gna` commands.
 | `GNA_RESYNC_SKEW` | `5m` | How far before the last successful poll a [resync](subscriptions.md#when-gmail-no-longer-has-the-history) still reports mail |
 | `GNA_BACKOFF_BASE` | `1s` | The wait after a first failed poll, pull or `watch` registration. It doubles with each further failure |
 | `GNA_BACKOFF_MAX` | `5m` | The longest wait between failed polls, pulls or `watch` registrations |
-| `GNA_WATCH_RENEW_BEFORE` | `48h` | Renew a Gmail `watch` when this much time or less remains before expiry |
-| `GNA_WATCH_WARN_BEFORE` | `24h` | Warn before a Gmail `watch` expires. Must be shorter than `GNA_WATCH_RENEW_BEFORE` |
 
 The durations use Go's format, such as `30s` or `5m`, and must be positive.
 Gná adds up to a fifth to each wait after a failure so that subscriptions do

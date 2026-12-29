@@ -126,20 +126,6 @@ func readCredentials(in io.Reader, out io.Writer) ([]byte, error) {
 	return []byte(trimmed), nil
 }
 
-func (a *app) watchRenewBefore() time.Duration {
-	if a.cfg.WatchRenewBefore > 0 {
-		return a.cfg.WatchRenewBefore
-	}
-	return 48 * time.Hour
-}
-
-func (a *app) watchWarnBefore() time.Duration {
-	if a.cfg.WatchWarnBefore > 0 {
-		return a.cfg.WatchWarnBefore
-	}
-	return 24 * time.Hour
-}
-
 func (a *app) clock() time.Time {
 	if a.now != nil {
 		return a.now().UTC()

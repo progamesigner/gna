@@ -15,20 +15,8 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.DatabaseURL != "/data/gna.db" || c.PollInterval != 5*time.Minute || c.Box == nil ||
-		c.WatchRenewBefore != 48*time.Hour || c.WatchWarnBefore != 24*time.Hour {
+	if c.DatabaseURL != "/data/gna.db" || c.PollInterval != 5*time.Minute || c.Box == nil {
 		t.Fatalf("config = %+v", c)
-	}
-}
-
-func TestWatchThresholdsRequireWarnShorterThanRenew(t *testing.T) {
-	_, err := Load(envOf(map[string]string{
-		"GNA_SECRET_KEY":         secret.NewKey(),
-		"GNA_WATCH_RENEW_BEFORE": "12h",
-		"GNA_WATCH_WARN_BEFORE":  "12h",
-	}))
-	if err == nil || !strings.Contains(err.Error(), "GNA_WATCH_WARN_BEFORE") {
-		t.Fatalf("err = %v", err)
 	}
 }
 

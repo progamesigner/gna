@@ -74,7 +74,7 @@ const usage = `Usage: gna <command>
   sink list
 
 Environment: GNA_DATABASE_URL (SQLite path or postgres:// URL), GNA_SECRET_KEY, and for
-serve GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL, GNA_WATCH_RENEW_BEFORE, GNA_WATCH_WARN_BEFORE.
+serve GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL.
 `
 
 func main() {
@@ -224,8 +224,6 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 	keeper := &gmail.WatchKeeper{
 		Client:       a.gmailClient,
 		Store:        a.db,
-		RenewBefore:  a.watchRenewBefore(),
-		WarnBefore:   a.watchWarnBefore(),
 		Backoff:      backoff.Delay,
 		Now:          a.clock,
 		Log:          a.log,

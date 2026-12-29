@@ -83,8 +83,6 @@ func TestEndToEndWatchRenewalExpiryWarningAndFallbackPolling(t *testing.T) {
 		now := time.Now().UTC().Truncate(time.Second)
 		exp := now.Add(7 * 24 * time.Hour)
 		h.gmail.SetWatchExpiration(exp)
-		h.a.cfg.WatchRenewBefore = 48 * time.Hour
-		h.a.cfg.WatchWarnBefore = 24 * time.Hour
 		h.a.now = func() time.Time { return now }
 		h.a.pubsubClient = func(context.Context, pubsub.Config) (*pubsub.Client, error) { return ps.Client(), nil }
 

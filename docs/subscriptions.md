@@ -89,19 +89,17 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
 - `serve` registers and renews one Gmail `watch` per Google connector that has
   active Gmail subscriptions, filtered to the labels watched on that account.
   It uses the existing `gmail.metadata` scope and needs no extra Gmail scope.
-- `serve` renews a watch when its remaining lifetime drops to
-  `GNA_WATCH_RENEW_BEFORE` (48 hours by default), or when the topic or watched
-  labels change.
-- If a watch cannot be renewed and enters `GNA_WATCH_WARN_BEFORE` (24 hours by
-  default), Gná writes one `watch_expiring` notice. If the watch expires, Gná
-  writes one `watch_expired` notice, even if the next reload renews it. If the
-  first registration fails, Gná writes one `watch_failed` notice, which asks you
-  to check the topic's project and publish access. Gná records
-  each watch notice and its marker in one transaction, so a restart does not
-  write it twice. A refused change of the topic or the watched labels counts as
-  a failed first registration, even while the old watch still runs. Renewal
-  clears the error and resets the alert state once the new expiration is past
-  the warning window.
+- `serve` renews a watch when 48 hours or less remain before it expires, or
+  when the topic or watched labels change.
+- If a watch cannot be renewed and has 24 hours or less left, Gná writes one
+  `watch_expiring` notice. If the watch expires, Gná writes one `watch_expired`
+  notice, even if the next reload renews it. If the first registration fails,
+  Gná writes one `watch_failed` notice, which asks you to check the topic's
+  project and publish access. Gná records each watch notice and its marker in
+  one transaction, so a restart does not write it twice. A refused change of the
+  topic or the watched labels counts as a failed first registration, even while
+  the old watch still runs. Renewal clears the error and resets the alert state
+  once the new expiration is past the warning window.
 - While every subscription of an account is paused, Gná does not renew its
   watch. It still writes the `watch_expiring` and `watch_expired` notices.
 - If Gmail refuses a registration or renewal, `serve` tries again at a later

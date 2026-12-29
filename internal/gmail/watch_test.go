@@ -33,12 +33,10 @@ func TestWatchKeeperRegistersRenewsAndTracksLabels(t *testing.T) {
 		now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 		fg.SetWatchExpiration(now.Add(7 * 24 * time.Hour))
 		k := &gmail.WatchKeeper{
-			Client:      func(string) *gmail.Client { return fg.Client() },
-			Store:       db,
-			RenewBefore: 48 * time.Hour,
-			WarnBefore:  24 * time.Hour,
-			Now:         func() time.Time { return now },
-			Log:         storetest.Quiet,
+			Client: func(string) *gmail.Client { return fg.Client() },
+			Store:  db,
+			Now:    func() time.Time { return now },
+			Log:    storetest.Quiet,
 		}
 
 		acct := gmail.WatchAccount{ConnectorID: c.ID, Identity: "personal", Account: "me@example.com", LabelIDs: []string{"L_b", "L_a", "L_a"}}
@@ -94,12 +92,10 @@ func TestWatchKeeperWarnsBeforeExpiryAndRecovers(t *testing.T) {
 		fg.SetWatchExpiration(exp)
 		newKeeper := func() *gmail.WatchKeeper {
 			return &gmail.WatchKeeper{
-				Client:      func(string) *gmail.Client { return fg.Client() },
-				Store:       db,
-				RenewBefore: 48 * time.Hour,
-				WarnBefore:  24 * time.Hour,
-				Now:         func() time.Time { return now },
-				Log:         storetest.Quiet,
+				Client: func(string) *gmail.Client { return fg.Client() },
+				Store:  db,
+				Now:    func() time.Time { return now },
+				Log:    storetest.Quiet,
 			}
 		}
 		k := newKeeper()
@@ -177,12 +173,10 @@ func TestWatchKeeperInitialFailureAndStaleCleanup(t *testing.T) {
 		fg.FailWatch(403)
 		now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 		k := &gmail.WatchKeeper{
-			Client:      func(string) *gmail.Client { return fg.Client() },
-			Store:       db,
-			RenewBefore: 48 * time.Hour,
-			WarnBefore:  24 * time.Hour,
-			Now:         func() time.Time { return now },
-			Log:         storetest.Quiet,
+			Client: func(string) *gmail.Client { return fg.Client() },
+			Store:  db,
+			Now:    func() time.Time { return now },
+			Log:    storetest.Quiet,
 		}
 		acct := []gmail.WatchAccount{{ConnectorID: c.ID, Identity: "personal", Account: "me@example.com", LabelIDs: []string{"L1"}}}
 		k.Sync(ctx, testTopic, acct, nil)
@@ -310,12 +304,10 @@ func TestWatchKeeperNoDuplicateNoticesOnMarkerInterruption(t *testing.T) {
 				fg.SetWatchExpiration(exp)
 				newKeeper := func() *gmail.WatchKeeper {
 					return &gmail.WatchKeeper{
-						Client:      func(string) *gmail.Client { return fg.Client() },
-						Store:       db,
-						RenewBefore: 48 * time.Hour,
-						WarnBefore:  24 * time.Hour,
-						Now:         func() time.Time { return now },
-						Log:         storetest.Quiet,
+						Client: func(string) *gmail.Client { return fg.Client() },
+						Store:  db,
+						Now:    func() time.Time { return now },
+						Log:    storetest.Quiet,
 					}
 				}
 				acct := []gmail.WatchAccount{{ConnectorID: c.ID, Identity: "personal", Account: "me@example.com", LabelIDs: []string{"L1"}}}
@@ -392,12 +384,10 @@ func TestWatchKeeperRecordsExpiryOnSuccessfulLateRenewal(t *testing.T) {
 		fg.SetWatchExpiration(exp)
 		newKeeper := func() *gmail.WatchKeeper {
 			return &gmail.WatchKeeper{
-				Client:      func(string) *gmail.Client { return fg.Client() },
-				Store:       db,
-				RenewBefore: 48 * time.Hour,
-				WarnBefore:  24 * time.Hour,
-				Now:         func() time.Time { return now },
-				Log:         storetest.Quiet,
+				Client: func(string) *gmail.Client { return fg.Client() },
+				Store:  db,
+				Now:    func() time.Time { return now },
+				Log:    storetest.Quiet,
 			}
 		}
 		acct := []gmail.WatchAccount{{ConnectorID: c.ID, Identity: "personal", Account: "me@example.com", LabelIDs: []string{"L1"}}}
@@ -475,8 +465,8 @@ func TestPausedWatchExpiryIsReportedWithoutRenewal(t *testing.T) {
 		fg.SetWatchExpiration(exp)
 		k := &gmail.WatchKeeper{
 			Client: func(string) *gmail.Client { return fg.Client() },
-			Store:  db, RenewBefore: 48 * time.Hour, WarnBefore: 24 * time.Hour,
-			Now: func() time.Time { return now }, Log: storetest.Quiet,
+			Store:  db,
+			Now:    func() time.Time { return now }, Log: storetest.Quiet,
 		}
 		k.Sync(ctx, testTopic, []gmail.WatchAccount{{ConnectorID: c.ID, Identity: "personal",
 			Account: "me@example.com", LabelIDs: []string{"L1"}}}, nil)
@@ -520,7 +510,7 @@ func TestWatchRetryWaitStartsAtTheFailure(t *testing.T) {
 				now = now.Add(4 * time.Minute) // Gmail takes this long to answer
 				return fg.Client()
 			},
-			Store: db, RenewBefore: 48 * time.Hour, WarnBefore: 24 * time.Hour,
+			Store:   db,
 			Backoff: func(int) time.Duration { return time.Minute },
 			Now:     func() time.Time { return now },
 			Log:     storetest.Quiet,
@@ -558,8 +548,8 @@ func TestFailedChangeOfAWatchIsReportedOnce(t *testing.T) {
 				now := time.Now().UTC().Truncate(time.Second)
 				k := &gmail.WatchKeeper{
 					Client: func(string) *gmail.Client { return fg.Client() },
-					Store:  db, RenewBefore: 48 * time.Hour, WarnBefore: 24 * time.Hour,
-					Now: func() time.Time { return now }, Log: storetest.Quiet,
+					Store:  db,
+					Now:    func() time.Time { return now }, Log: storetest.Quiet,
 				}
 				sync := func(topic, label string) (string, int) {
 					t.Helper()
@@ -575,7 +565,7 @@ func TestFailedChangeOfAWatchIsReportedOnce(t *testing.T) {
 							t.Fatalf("notice %+v", n)
 						}
 					}
-					return w.State(now, k.WarnBefore), len(notices)
+					return w.State(now, gmail.WatchWarnBefore), len(notices)
 				}
 				if state, n := sync(testTopic, "L1"); state != store.WatchOK || n != 0 {
 					t.Fatalf("registered: %s, %d notices", state, n)

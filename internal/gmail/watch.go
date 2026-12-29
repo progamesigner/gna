@@ -11,6 +11,12 @@ import (
 	"github.com/progamesigner/gna/internal/store"
 )
 
+// A watch lasts up to 7 days. Gná renews it with this much left, and warns with this much left.
+const (
+	WatchRenewBefore = 48 * time.Hour
+	WatchWarnBefore  = 24 * time.Hour
+)
+
 // WatchAccount is one Google connector that has active runnable Gmail subscriptions.
 type WatchAccount struct {
 	ConnectorID int64
@@ -23,10 +29,8 @@ type WatchAccount struct {
 // Renewal errors never stop fallback polling; warnings and expiry notices fire once per
 // incident and clear when a renewal extends the watch past the warning window.
 type WatchKeeper struct {
-	Client      func(account string) *Client
-	Store       *store.Store
-	RenewBefore time.Duration
-	WarnBefore  time.Duration
+	Client func(account string) *Client
+	Store  *store.Store
 	// Backoff is the wait after so many failed registrations in a row; nil retries at once.
 	Backoff func(failures int) time.Duration
 	Now     func() time.Time
@@ -171,7 +175,7 @@ func (k *WatchKeeper) syncOne(ctx context.Context, topic string, a WatchAccount,
 		w.ExpiresAt.IsZero() ||
 		w.Topic != topic ||
 		!slices.Equal(w.LabelIDs, labels) ||
-		!w.ExpiresAt.After(now.Add(k.RenewBefore))
+		!w.ExpiresAt.After(now.Add(WatchRenewBefore))
 
 	if needsRenew && !k.PauseRenewal && k.canRetry(a.ConnectorID, now) {
 		res, err := k.Client(a.Account).Watch(ctx, topic, labels)
@@ -186,7 +190,7 @@ func (k *WatchKeeper) syncOne(ctx context.Context, topic string, a WatchAccount,
 			}
 		} else {
 			k.clearRetry(a.ConnectorID)
-			clearNotices := res.Expiration.After(now.Add(k.WarnBefore))
+			clearNotices := res.Expiration.After(now.Add(WatchWarnBefore))
 			if saveErr := k.Store.SaveGmailWatch(ctx, a.ConnectorID, topic, labels, res.HistoryID, res.Expiration, now, clearNotices); saveErr != nil {
 				k.Log.Error("cannot save gmail watch", "connector", ref, "error", saveErr)
 			} else {
@@ -208,7 +212,7 @@ func (k *WatchKeeper) syncOne(ctx context.Context, topic string, a WatchAccount,
 
 func (k *WatchKeeper) checkExpiry(ctx context.Context, w *store.GmailWatch, now time.Time) {
 	var kind, detail string
-	switch w.State(now, k.WarnBefore) {
+	switch w.State(now, WatchWarnBefore) {
 	case store.WatchFailed:
 		if !w.ExpiredNotifiedAt.IsZero() {
 			return

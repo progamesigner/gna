@@ -124,5 +124,5 @@ When any Gmail watch is on record for the selected identity, `gna health` also
 prints a `Watches:` table with each connector's state (`ok`, `expiring`,
 `expired` or `failed`), expiration time, last renewal time and last renewal
 error. Like outages, the watch state is computed from the stored expiration
-time and `GNA_WATCH_WARN_BEFORE`, so it stays current even while `serve` is
-stopped.
+time, so it stays current even while `serve` is stopped. A watch is `expiring`
+in its last 24 hours.
