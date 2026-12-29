@@ -243,3 +243,37 @@ func TestWorkerRetainsHintArrivingDuringSuccessfulBackoffRetry(t *testing.T) {
 		}
 	})
 }
+
+// Gmail was read because of a hint, so mail found by the retries is not a fallback catch-up.
+func TestWorkerRetryOfAFailedHintKeepsTheHintTrigger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var triggers []detector.Trigger
+		tick := func(ctx context.Context, _ subscription.Subscription) (detector.Outcome, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			triggers = append(triggers, detector.TriggerFromContext(ctx))
+			if n := len(triggers); n == 2 || n == 3 {
+				return detector.Outcome{}, errors.New("gmail 503")
+			}
+			return detector.Outcome{}, nil
+		}
+
+		sub := subscription.Subscription{Identity: "personal", Slug: "billing"}
+		w := watch.StartWorker(sub, tick, 5*time.Minute, watch.Backoff{Base: time.Second, Max: 5 * time.Minute}, quiet)
+		defer w.Stop()
+		synctest.Wait()
+		w.Hint()
+		// The two retries, then the next periodic poll.
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+
+		mu.Lock()
+		defer mu.Unlock()
+		want := []detector.Trigger{detector.TriggerPoll, detector.TriggerHint, detector.TriggerHint,
+			detector.TriggerHint, detector.TriggerPoll}
+		if len(triggers) < len(want) || !slices.Equal(triggers[:len(want)], want) {
+			t.Fatalf("triggers = %v, want %v", triggers, want)
+		}
+	})
+}

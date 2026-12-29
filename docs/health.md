@@ -116,6 +116,10 @@ polling caught during the period while Gmail Pub/Sub push hints were
 configured. Messages found by a push hint count as 0, and polling-only setups
 always show 0. Replayed history ranges and dry runs add nothing.
 
+A retry of a read that a hint started still counts as hinted. After a restart,
+the first read counts as a poll, so mail that arrived while `serve` was stopped
+adds to `FALLBACK` even when its push hint was fine.
+
 When any Gmail watch is on record for the selected identity, `gna health` also
 prints a `Watches:` table with each connector's state (`ok`, `expiring`,
 `expired` or `failed`), expiration time, last renewal time and last renewal

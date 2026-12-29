@@ -130,6 +130,7 @@ func (w *Worker) loop(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	failures := 0
+	hinted := false // a hint started one of the failed ticks, so the retries count as hinted
 	for {
 		var reply chan result
 		trigger := detector.TriggerPoll
@@ -150,6 +151,9 @@ func (w *Worker) loop(ctx context.Context) {
 			case <-hints:
 				trigger = detector.TriggerHint
 			case <-timer.C:
+				if hinted {
+					trigger = detector.TriggerHint
+				}
 				if failures > 0 {
 					select {
 					case <-w.hints:
@@ -174,10 +178,11 @@ func (w *Worker) loop(ctx context.Context) {
 		next := w.poll
 		if r.err != nil && ctx.Err() == nil {
 			failures++
+			hinted = hinted || trigger == detector.TriggerHint
 			next = w.backoff.Delay(failures)
 			w.log.Warn("tick failed", "failures", failures, "retry_in", next, "error", r.err)
 		} else {
-			failures = 0
+			failures, hinted = 0, false
 		}
 		timer.Reset(next)
 	}
