@@ -159,6 +159,6 @@ of what CI runs.
 
 ## License
 
-The source code and documentation for Gná are licensed under the [Apache License 2.0](LICENSE). Third-party materials retain their own licenses.
+The source code and documentation for Gná are licensed under the [Apache License 2.0](LICENSE). Third-party licenses are included in `/licenses` in container images and in the separate release license archive.
 
 Copyright (c) 2026 Yang Sheng Han

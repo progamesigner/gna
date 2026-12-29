@@ -133,9 +133,12 @@ jobs:
         path: dist
         merge-multiple: true
     - run: |
+        container=$(docker create "ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}")
+        docker cp "$container:/licenses" licenses
+        tar -czf "dist/gna_${GITHUB_REF_NAME}_licenses.tar.gz" licenses
         cd dist
         files=(gna_*)
-        test "${#files[@]}" -eq 6
+        test "${#files[@]}" -eq 7
         sha256sum "${files[@]}" > SHA256SUMS
     - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
       with:
