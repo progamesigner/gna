@@ -30,7 +30,8 @@ func TestValidation(t *testing.T) {
 		Subscription:    "projects/test-proj/subscriptions/gna-gmail-pull",
 		CredentialsJSON: sa,
 	}
-	if err := pubsub.Validate(good); err != nil {
+	_, credErr := pubsub.ValidateCredentials([]byte(sa))
+	if err := errors.Join(pubsub.ValidateTopic(good.Topic), pubsub.ValidateSubscription(good.Subscription), credErr); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}
 	if email := pubsub.ServiceAccountEmail(good); email != "gna-pubsub@test-proj.iam.gserviceaccount.com" {
@@ -58,13 +59,12 @@ func TestDecodeNotification(t *testing.T) {
 	for _, tc := range []struct {
 		payload string
 		email   string
-		hid     string
 	}{
-		{`{"emailAddress":"ME@Example.COM","historyId":12345}`, "me@example.com", "12345"},
-		{`{"emailAddress":"me@example.com","historyId":"67890"}`, "me@example.com", "67890"},
+		{`{"emailAddress":"ME@Example.COM","historyId":12345}`, "me@example.com"},
+		{`{"emailAddress":"me@example.com","historyId":"67890"}`, "me@example.com"},
 	} {
 		n, err := pubsub.DecodeNotification(encode(tc.payload))
-		if err != nil || n.EmailAddress != tc.email || n.HistoryID != tc.hid {
+		if err != nil || n.EmailAddress != tc.email {
 			t.Fatalf("%s -> %+v, %v", tc.payload, n, err)
 		}
 	}
@@ -197,7 +197,6 @@ func (s *ackReplayServer) client() *pubsub.Client {
 		BaseURL:     s.URL,
 		HTTP:        s.Server.Client(),
 		TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fake-token"}),
-		MaxMessages: 100,
 	}
 }
 

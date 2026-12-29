@@ -35,8 +35,6 @@ type WatchKeeper struct {
 	Backoff func(failures int) time.Duration
 	Now     func() time.Time
 	Log     *slog.Logger
-	// PauseRenewal skips users.watch calls while still checking expiry (used in tests).
-	PauseRenewal bool
 
 	mu      sync.Mutex
 	retries map[int64]retry
@@ -177,7 +175,7 @@ func (k *WatchKeeper) syncOne(ctx context.Context, topic string, a WatchAccount,
 		!slices.Equal(w.LabelIDs, labels) ||
 		!w.ExpiresAt.After(now.Add(WatchRenewBefore))
 
-	if needsRenew && !k.PauseRenewal && k.canRetry(a.ConnectorID, now) {
+	if needsRenew && k.canRetry(a.ConnectorID, now) {
 		res, err := k.Client(a.Account).Watch(ctx, topic, labels)
 		if ctx.Err() != nil {
 			return

@@ -149,7 +149,7 @@ func TestWatchKeeperWarnsBeforeExpiryAndRecovers(t *testing.T) {
 		}
 
 		// A later incident can warn again.
-		k.PauseRenewal = true
+		fg.FailWatch(403)
 		now = nextExp.Add(-6 * time.Hour)
 		k.Sync(ctx, testTopic, acct, nil)
 		notices, _ = db.Notices(ctx)

@@ -295,10 +295,6 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]any{"historyId": strconv.FormatInt(s.historyID, 10)})
 	case path == prefix+"/watch" && r.Method == http.MethodPost:
 		s.watch(w, r)
-	case path == prefix+"/stop" && r.Method == http.MethodPost:
-		s.watchExpiresAt = time.Time{}
-		s.watchLabels = nil
-		w.WriteHeader(http.StatusNoContent)
 	case path == prefix+"/history":
 		s.listHistory(w, q.Get("startHistoryId"), q.Get("labelId"), q.Get("pageToken"))
 	case path == prefix+"/labels":

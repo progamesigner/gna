@@ -160,11 +160,10 @@ type app struct {
 	google *connector.Google
 	log    *slog.Logger
 	// gmailURL and pubsubURL are API endpoints; tests point them at fakes.
-	gmailURL          string
-	pubsubURL         string
-	pubsubClient      func(context.Context, pubsub.Config) (*pubsub.Client, error)
-	now               func() time.Time
-	pauseWatchRenewal bool
+	gmailURL     string
+	pubsubURL    string
+	pubsubClient func(context.Context, pubsub.Config) (*pubsub.Client, error)
+	now          func() time.Time
 	// watches is set by pipeline, so that tests can wait for its registrations.
 	watches *gmail.WatchKeeper
 }
@@ -222,12 +221,11 @@ func (a *app) pipeline() (*watch.Manager, *detector.Detector) {
 	}
 	backoff := watch.Backoff{Base: a.cfg.BackoffBase, Max: a.cfg.BackoffMax}
 	keeper := &gmail.WatchKeeper{
-		Client:       a.gmailClient,
-		Store:        a.db,
-		Backoff:      backoff.Delay,
-		Now:          a.clock,
-		Log:          a.log,
-		PauseRenewal: a.pauseWatchRenewal,
+		Client:  a.gmailClient,
+		Store:   a.db,
+		Backoff: backoff.Delay,
+		Now:     a.clock,
+		Log:     a.log,
 	}
 	a.watches = keeper
 	m := &watch.Manager{

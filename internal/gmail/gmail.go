@@ -216,11 +216,3 @@ func (c *Client) Watch(ctx context.Context, topic string, labelIDs []string) (Wa
 		Expiration: time.UnixMilli(r.Expiration).UTC(),
 	}, nil
 }
-
-// StopWatch asks Gmail to stop sending push notifications for the mailbox.
-func (c *Client) StopWatch(ctx context.Context) error {
-	_, err := request(ctx, c, func(s *api.Service) (struct{}, error) {
-		return struct{}{}, s.Users.Stop("me").Context(ctx).Do()
-	})
-	return err
-}

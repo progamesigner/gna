@@ -60,7 +60,6 @@ func (s *Server) Client() *pubsub.Client {
 		BaseURL:     s.URL,
 		HTTP:        s.Server.Client(),
 		TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fake-pubsub-token"}),
-		MaxMessages: 100,
 	}
 }
 

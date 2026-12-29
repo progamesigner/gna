@@ -98,18 +98,6 @@ func ValidateCredentials(raw []byte) (string, error) {
 	return meta.ClientEmail, nil
 }
 
-// Validate checks every field of c without returning any secret value.
-func Validate(c Config) error {
-	if err := ValidateTopic(c.Topic); err != nil {
-		return err
-	}
-	if err := ValidateSubscription(c.Subscription); err != nil {
-		return err
-	}
-	_, err := ValidateCredentials([]byte(c.CredentialsJSON))
-	return err
-}
-
 // ServiceAccountEmail returns the client_email from c's credentials JSON, or "".
 func ServiceAccountEmail(c Config) string {
 	var meta struct {
@@ -124,7 +112,6 @@ func ServiceAccountEmail(c Config) string {
 // Notification is the decoded payload Gmail publishes to Cloud Pub/Sub.
 type Notification struct {
 	EmailAddress string
-	HistoryID    string
 }
 
 // DecodeNotification decodes a base64-encoded Gmail Pub/Sub message payload.
@@ -137,8 +124,7 @@ func DecodeNotification(encoded string) (Notification, error) {
 		}
 	}
 	var body struct {
-		EmailAddress string          `json:"emailAddress"`
-		HistoryID    json.RawMessage `json:"historyId"`
+		EmailAddress string `json:"emailAddress"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return Notification{}, errors.New("invalid JSON payload")
@@ -147,8 +133,7 @@ func DecodeNotification(encoded string) (Notification, error) {
 	if email == "" {
 		return Notification{}, errors.New("missing emailAddress")
 	}
-	hid := strings.Trim(strings.TrimSpace(string(body.HistoryID)), `"`)
-	return Notification{EmailAddress: email, HistoryID: hid}, nil
+	return Notification{EmailAddress: email}, nil
 }
 
 // defaultPullWait is longer than Pub/Sub is expected to hold a pull with no messages.
@@ -158,6 +143,9 @@ const defaultPullWait = 90 * time.Second
 // idlePulls is how many pulls in a row without an answer mean an idle mailbox and no longer
 // a failure. They take less time than an outage does, so one error leaves no notice.
 const idlePulls = 5
+
+// maxMessages is how many messages one pull asks for.
+const maxMessages = 100
 
 // errNoAnswer is a pull that got no answer in time. It says nothing about messages.
 var errNoAnswer = errors.New("pubsub: no answer to the pull")
@@ -170,7 +158,6 @@ type Client struct {
 	BaseURL     string
 	HTTP        *http.Client
 	TokenSource oauth2.TokenSource
-	MaxMessages int64
 	// PullWait is how long a pull may stay unanswered; 0 means defaultPullWait.
 	PullWait time.Duration
 }
@@ -191,7 +178,6 @@ func NewClient(ctx context.Context, cfg Config, baseURL string, hc *http.Client)
 		BaseURL:     baseURL,
 		HTTP:        hc,
 		TokenSource: jwtCfg.TokenSource(tokCtx),
-		MaxMessages: 100,
 	}, nil
 }
 
@@ -217,13 +203,9 @@ func (c *Client) Pull(ctx context.Context, subscription string) ([]*api.Received
 	if err != nil {
 		return nil, err
 	}
-	maxMsgs := c.MaxMessages
-	if maxMsgs <= 0 {
-		maxMsgs = 100
-	}
 	pullCtx, cancel := context.WithTimeout(ctx, cmp.Or(c.PullWait, defaultPullWait))
 	defer cancel()
-	res, err := svc.Projects.Subscriptions.Pull(subscription, &api.PullRequest{MaxMessages: maxMsgs}).Context(pullCtx).Do()
+	res, err := svc.Projects.Subscriptions.Pull(subscription, &api.PullRequest{MaxMessages: maxMessages}).Context(pullCtx).Do()
 	if err != nil {
 		if ctx.Err() == nil && pullCtx.Err() != nil {
 			return nil, errNoAnswer
