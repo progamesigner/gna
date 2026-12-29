@@ -192,6 +192,11 @@ func TestWatchKeeperInitialFailureAndStaleCleanup(t *testing.T) {
 		if len(notices) != 1 || notices[0].Kind != store.NoticeWatchFailed {
 			t.Fatalf("initial failure notices = %+v", notices)
 		}
+		for _, want := range []string{"same project as the Google OAuth client", "publish", "HTTP 403"} {
+			if !strings.Contains(notices[0].Detail, want) {
+				t.Errorf("watch_failed detail %q does not mention %q", notices[0].Detail, want)
+			}
+		}
 
 		// Paused connector keeps its watch row.
 		k.Sync(ctx, testTopic, nil, map[int64]bool{c.ID: true})

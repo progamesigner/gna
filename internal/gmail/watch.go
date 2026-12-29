@@ -210,7 +210,8 @@ func (k *WatchKeeper) checkExpiry(ctx context.Context, w *store.GmailWatch, now 
 			return
 		}
 		kind = store.NoticeWatchFailed
-		detail = "Gmail watch registration failed; fallback polling continues"
+		detail = "Gmail watch registration failed; fallback polling continues; check that the Pub/Sub " +
+			"topic is in the same project as the Google OAuth client and that Gmail may publish to it"
 		if w.LastError != "" {
 			detail += ": " + w.LastError
 		}

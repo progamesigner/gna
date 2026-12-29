@@ -72,7 +72,8 @@ stays on as a fallback.
 Without Pub/Sub configuration, Gná polls only. To receive earlier wake-up hints
 from Gmail, configure a Google Cloud Pub/Sub topic and pull subscription with a
 service account JSON key that has `roles/pubsub.subscriber` on the subscription
-(and grant Gmail publish access on the topic):
+(and grant Gmail publish access on the topic). The topic has to be in the same
+Google Cloud project as the OAuth client from `gna google client set`:
 
 ```sh
 gna gmail pubsub set --topic projects/PROJECT/topics/TOPIC \
@@ -94,7 +95,8 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
 - If a watch cannot be renewed and enters `GNA_WATCH_WARN_BEFORE` (24 hours by
   default), Gná writes one `watch_expiring` notice. If the watch expires, Gná
   writes one `watch_expired` notice, even if the next reload renews it. If the
-  first registration fails, Gná writes one `watch_failed` notice. Gná records
+  first registration fails, Gná writes one `watch_failed` notice, which asks you
+  to check the topic's project and publish access. Gná records
   each watch notice and its marker in one transaction, so a restart does not
   write it twice. A refused change of the topic or the watched labels counts as
   a failed first registration, even while the old watch still runs. Renewal
