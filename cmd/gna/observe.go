@@ -10,6 +10,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/progamesigner/gna/internal/pubsub"
 	"github.com/progamesigner/gna/internal/store"
 	"github.com/progamesigner/gna/internal/subscription"
 )
@@ -64,7 +65,16 @@ func (a *app) status(ctx context.Context, out io.Writer) error {
 	}
 	fmt.Fprintln(out, "\nWatches:")
 	if len(watches) == 0 {
-		fmt.Fprintln(out, "No Gmail watches (polling-only mode).")
+		push, err := a.db.HasCredential(ctx, pubsub.CredentialName)
+		if err != nil {
+			return err
+		}
+		if push {
+			fmt.Fprintln(out, "No Gmail watches yet: `gna serve` registers one for each account "+
+				"with an active Gmail subscription.")
+		} else {
+			fmt.Fprintln(out, "No Gmail watches (polling-only mode).")
+		}
 		return nil
 	}
 	return a.writeWatches(out, watches, true)

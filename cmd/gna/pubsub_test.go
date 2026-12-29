@@ -429,3 +429,20 @@ func TestPushNoticeAfterAShortRecovery(t *testing.T) {
 		}
 	})
 }
+
+// Between `gmail pubsub set` and the first registration there is no watch yet.
+func TestStatusWithPubSubAndNoWatchIsNotPollingOnly(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		h := newHarness(t, dsn)
+		status := func() string {
+			return h.run(false, func(b *bytes.Buffer) error { return h.a.status(t.Context(), b) })
+		}
+		mustContain(t, status(), "polling-only mode")
+		h.configurePubSub(fakepubsub.New(t))
+		out := status()
+		mustContain(t, out, "No Gmail watches yet")
+		if strings.Contains(out, "polling-only") {
+			t.Fatalf("status with Pub/Sub configured:\n%s", out)
+		}
+	})
+}
