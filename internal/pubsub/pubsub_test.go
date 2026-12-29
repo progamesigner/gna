@@ -630,3 +630,32 @@ func TestUnansweredPullsDoNotHideAFailure(t *testing.T) {
 		t.Fatalf("an idle mailbox still fails: %+v", h)
 	}
 }
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A token request ignores cancellation, so its own timeout bounds how long Stop waits.
+func TestTokenRequestTimesOutWithinTenSeconds(t *testing.T) {
+	var left time.Duration
+	hc := &http.Client{Timeout: time.Minute, Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if at, ok := r.Context().Deadline(); ok {
+			left = time.Until(at)
+		}
+		return nil, errors.New("no token in this test")
+	})}
+	sa := fakepubsub.ServiceAccountJSON(t, "gna-pubsub@test-proj.iam.gserviceaccount.com")
+	client, err := pubsub.NewClient(t.Context(), pubsub.Config{CredentialsJSON: sa}, "", hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.TokenSource.Token(); err == nil {
+		t.Fatal("token request succeeded")
+	}
+	if left <= 0 || left > 10*time.Second {
+		t.Fatalf("token request may take %v, want at most 10s", left)
+	}
+	if hc.Timeout != time.Minute {
+		t.Fatalf("the shared client's timeout became %v", hc.Timeout)
+	}
+}

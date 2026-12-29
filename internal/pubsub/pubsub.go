@@ -162,6 +162,9 @@ const idlePulls = 5
 // errNoAnswer is a pull that got no answer in time. It says nothing about messages.
 var errNoAnswer = errors.New("pubsub: no answer to the pull")
 
+// A token request ignores cancellation, so this bounds how long stopping the pull loop waits.
+const tokenTimeout = 10 * time.Second
+
 // Client pulls and acknowledges messages on a Pub/Sub subscription via the REST API.
 type Client struct {
 	BaseURL     string
@@ -178,10 +181,12 @@ func NewClient(ctx context.Context, cfg Config, baseURL string, hc *http.Client)
 	if err != nil {
 		return nil, err
 	}
-	tokCtx := ctx
+	var tokenHTTP http.Client
 	if hc != nil {
-		tokCtx = context.WithValue(ctx, oauth2.HTTPClient, hc)
+		tokenHTTP = *hc
 	}
+	tokenHTTP.Timeout = tokenTimeout
+	tokCtx := context.WithValue(ctx, oauth2.HTTPClient, &tokenHTTP)
 	return &Client{
 		BaseURL:     baseURL,
 		HTTP:        hc,
