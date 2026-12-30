@@ -65,28 +65,25 @@ use the same tables.
 
 ### Upgrade to 0.3.0
 
-Version 0.3.0 changes the tables the first time any of its commands opens the
-database. After that, version 0.2.0 stops with `database schema is version 4,
-newer than this gna knows (2)`. The only way back is a backup from before the
-upgrade, so make one first. Version 0.1.2 and earlier can upgrade directly.
+Back up the database first. For PostgreSQL you can do this while Gná runs.
 
-1. Stop `gna serve`.
-2. Back up the database. For SQLite, copy the file and, if they exist, the
-   `-wal` and `-shm` files beside it:
+```sh
+pg_dump --format=custom --file=gna-before-0.3.0.dump gna
+```
 
-   ```sh
-   mkdir gna-before-0.3.0
-   cp -a gna.db* gna-before-0.3.0/
-   ```
+For SQLite, take a consistent snapshot with the SQLite CLI.
 
-   For PostgreSQL, `gna` here is the database's name:
+```sh
+mkdir gna-before-0.3.0
+sqlite3 gna.db ".backup gna-before-0.3.0/gna.db"
+```
 
-   ```sh
-   pg_dump --format=custom --file=gna-before-0.3.0.dump gna
-   ```
-
-3. Start version 0.3.0, then check it with `gna subscription check` and
-   `gna health`.
+Start version 0.3.0. The first command applies migrations 3 through 5 to a
+0.2.0 database. Version 0.1.2 and earlier can upgrade directly. During a
+rolling update, running 0.2.0 processes can still read and write but ignore
+delivery delays. Finish replacing them before relying on backoff. A new
+0.2.0 process refuses schema version 5. Check the new version with
+`gna subscription check` and `gna health`.
 
 Cursors, events and event keys stay as they are, so the upgrade does not
 report old mail again. Gná keeps polling only until you configure

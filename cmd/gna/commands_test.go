@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -177,4 +178,31 @@ func TestGmailLabelsListsTheAccountsLabels(t *testing.T) {
 		return h.a.gmailLabels(t.Context(), []string{"--account", "other@example.com"}, b)
 	})
 	h.run(true, func(b *bytes.Buffer) error { return h.a.gmailLabels(t.Context(), nil, b) })
+}
+
+func TestRetryOnlyOwnFailedEvent(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		h := newHarness(t, dsn)
+		ctx := t.Context()
+		for _, status := range []string{"shadow", "pending", "failed"} {
+			ev, err := h.a.db.Record(ctx, h.sub, []store.Change{{Object: status, Item: status}}, "1000", time.Now(), status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"--identity", "company", "--id", strconv.FormatInt(ev[0].ID, 10)}
+			retry := func(b *bytes.Buffer) error { return h.a.retryEvent(ctx, args, b) }
+			h.run(true, retry)
+			args[1] = "personal"
+			h.run(status != "failed", retry)
+			h.run(true, retry)
+		}
+		_, d := h.a.pipeline()
+		if _, err := d.Tick(ctx, h.sub); err != nil {
+			t.Fatal(err)
+		}
+		got, err := h.a.db.Events(ctx, h.sub.ID)
+		if err != nil || len(got) != 3 || got[0].Status != "shadow" || got[2].Status != "pending" || got[2].Attempts != 0 {
+			t.Fatalf("events %+v, %v", got, err)
+		}
+	})
 }

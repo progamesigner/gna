@@ -127,5 +127,8 @@ func (s *Sink) Deliver(ctx context.Context, e store.Event) error {
 	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return fmt.Errorf("huginn: HTTP %d: %w", res.StatusCode, detector.ErrUnavailable)
 	}
+	if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout {
+		return fmt.Errorf("huginn: HTTP %d: %w", res.StatusCode, detector.ErrPermanent)
+	}
 	return fmt.Errorf("huginn: HTTP %d", res.StatusCode)
 }

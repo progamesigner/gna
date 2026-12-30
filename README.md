@@ -49,7 +49,7 @@ The first command that opens a database creates its tables and logs
 
 ```
 Subscriptions:
-SUBSCRIPTION  STATUS  CONNECTOR  SPEC  POSITION  SYNCED  SHADOW  PENDING  DELIVERED
+SUBSCRIPTION  STATUS  CONNECTOR  SPEC  POSITION  SYNCED  SHADOW  PENDING  DELIVERED  FAILED
 
 Sinks:
 No sinks: every trigger is in Shadow mode.
@@ -118,7 +118,7 @@ and how Gná retries.
 ```sh
 gna status                   # cursors, event counts per status, sinks, connectors
 gna events --limit 20        # the newest events, with delivery attempts and errors
-gna notices                  # paused subscriptions, expired cursors, revoked connectors, watch and push alerts
+gna notices                  # polling, connector, watch, push and delivery alerts
 gna health                   # how much of the last 7 days was polled, and every gap
 gna subscription check       # what serve would run, and where each event would go
 gna poll --once --dry-run    # reads Gmail once and lists what a poll would record

@@ -29,7 +29,7 @@ func (a *app) status(ctx context.Context, out io.Writer) error {
 	}
 	fmt.Fprintln(out, "Subscriptions:")
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "SUBSCRIPTION\tSTATUS\tCONNECTOR\tSPEC\tPOSITION\tSYNCED\tSHADOW\tPENDING\tDELIVERED")
+	fmt.Fprintln(w, "SUBSCRIPTION\tSTATUS\tCONNECTOR\tSPEC\tPOSITION\tSYNCED\tSHADOW\tPENDING\tDELIVERED\tFAILED")
 	for _, r := range records {
 		position, synced := "-", "-"
 		c, err := a.db.Cursor(ctx, r.ID)
@@ -40,8 +40,8 @@ func (a *app) status(ctx context.Context, out io.Writer) error {
 			position, synced = c.Position, c.SyncedAt.Format(time.RFC3339)
 		}
 		n := counts[r.ID]
-		fmt.Fprintf(w, "%s:%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\n", r.Identity, r.Slug, r.Status, r.ConnectorRef, r.Spec,
-			position, synced, n[store.StatusShadow], n[store.StatusPending], n[store.StatusDelivered])
+		fmt.Fprintf(w, "%s:%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\n", r.Identity, r.Slug, r.Status, r.ConnectorRef, r.Spec,
+			position, synced, n[store.StatusShadow], n[store.StatusPending], n[store.StatusDelivered], n[store.StatusFailed])
 	}
 	if err := w.Flush(); err != nil {
 		return err
@@ -122,7 +122,7 @@ func (a *app) events(ctx context.Context, args []string, out io.Writer) error {
 	var f store.EventFilter
 	fs.StringVar(&f.Identity, "identity", "", "only this identity")
 	fs.StringVar(&f.Slug, "subscription", "", "only subscriptions with this slug")
-	fs.StringVar(&f.Status, "status", "", "only shadow, pending or delivered")
+	fs.StringVar(&f.Status, "status", "", "only shadow, pending, delivered or failed")
 	limit := limitFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err

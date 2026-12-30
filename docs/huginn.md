@@ -85,24 +85,34 @@ has to fetch the message with access of its own.
 
 Only the answer 202, which Huginn gives when it accepts an event, marks the
 event `delivered`. Gná does not follow redirects, so `--url` has to be the
-address where Huginn itself answers. After any other answer, or none within 60
-seconds, the event stays `pending`. Gná counts the attempt and keeps the
-error, and both appear in `gna events`.
+address where Huginn itself answers. Gná records each attempt and the last error in
+`gna events`. Each retry uses the same `Idempotency-Key` so Huginn can recognize
+an event it already accepted if its answer was lost.
 
-Gná tries pending events again after every poll of their subscription, with the
-same `Idempotency-Key` and no limit on attempts. Huginn can receive the same
-event more than once, for example when its answer was lost, and the key is how
-it tells them apart.
+After a failed attempt, Gná waits one minute before the next try. The delay
+doubles with each attempt up to one hour and survives restarts. Gná reads Gmail
+first, then tries each event due at that poll once. Newer events can arrive
+before an older event whose retry is still pending.
 
-Gná reads Gmail first and then sends, each event at most once per poll. It
-keeps recording new events while Huginn is down and sends them in order once it
-answers.
+If Huginn gives no answer within 60 seconds or returns 408, 429 or a 5xx
+response, Gná keeps retrying without a limit. No answer, 429, 502, 503 and
+504 also end that trigger's turn for this poll. Other responses let Gná try
+the next event. Redirects and unexpected success codes keep the event pending.
 
-When a request gets no answer at all, or the answer 429, 502, 503 or 504, the
-subscription's other events for that trigger wait for the next poll, so that a
-Huginn that hangs or is overloaded does not get one request per event. An event
-that causes this every time therefore holds back the ones after it. After any
-other answer Gná goes on with the next event.
+After three 4xx responses other than 408 and 429, Gná stops retrying the
+event, marks it `failed` and writes a `delivery_failed` notice. Check the
+trigger, address and token. Once you have fixed the cause, use the event ID
+from the list to queue it again.
+
+```sh
+gna events --identity personal --status failed
+gna events retry --identity personal --id 42
+```
+
+This clears the error and resets the count of permanent failures. The total
+attempt count still determines the delay if the next attempt fails. The event
+waits for a poll with a sink for its original identity and trigger. You cannot
+retry a Shadow event or an event of an archived subscription.
 
 A subscription polls again only after its sending is done. So that a slow
 Huginn cannot put that off for long, Gná starts no further request for a

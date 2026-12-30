@@ -187,7 +187,7 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 		return SubscriptionRecord{}, ErrConflict
 	}
 	if r.Status == subscription.StatusArchived {
-		if _, err := s.exec(ctx, tx, `UPDATE event SET status = ?, last_error = ?, updated_at = ? WHERE subscription_id = ? AND status = ?`,
+		if _, err := s.exec(ctx, tx, `UPDATE event SET next_attempt_at = NULL, status = ?, last_error = ?, updated_at = ? WHERE subscription_id = ? AND status = ?`,
 			StatusShadow, "cancelled: the subscription was archived", s.ts(now), r.ID, StatusPending); err != nil {
 			return SubscriptionRecord{}, err
 		}

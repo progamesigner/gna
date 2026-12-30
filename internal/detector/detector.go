@@ -26,6 +26,8 @@ type Sink interface {
 // ErrUnavailable marks a delivery error that would meet the sink's other events too.
 var ErrUnavailable = errors.New("sink unavailable")
 
+var ErrPermanent = errors.New("permanent delivery error")
+
 // deliverFor is the default for Detector.DeliverFor.
 const deliverFor = time.Minute
 
@@ -63,8 +65,9 @@ type Detector struct {
 	// newly recorded items on a periodic fallback poll count as reconciliation catch-ups.
 	PushActive func(ctx context.Context, sub subscription.Subscription) (bool, error)
 	// DeliverFor limits how long a tick starts deliveries for one trigger; zero means a minute.
-	DeliverFor time.Duration
-	Log        *slog.Logger
+	DeliverFor    time.Duration
+	DeliveryClock func() time.Time
+	Log           *slog.Logger
 }
 
 type Outcome struct {
@@ -192,15 +195,16 @@ func (d *Detector) sinks() sinkFunc {
 	}
 }
 
-// Each pending event goes to the sink of the trigger it was recorded for. Delivery
-// failures never block detection; the event stays pending for the next tick. After a
-// sink is unavailable or gives no answer at all, its other events wait too instead of
-// failing in turn. The next poll waits for this, so each trigger stops after DeliverFor.
+// An unavailable sink ends this trigger's turn so detection can resume.
 func (d *Detector) deliverPending(ctx context.Context, sinks sinkFunc, sub subscription.Subscription) {
 	if ctx.Err() != nil {
 		return
 	}
-	events, err := d.Store.PendingEvents(ctx, sub.ID)
+	now := d.DeliveryClock
+	if now == nil {
+		now = time.Now
+	}
+	events, err := d.Store.PendingEvents(ctx, sub.ID, now())
 	if err != nil {
 		d.Log.Warn("cannot read pending events", "subscription", sub.Key(), "error", err)
 		return
@@ -218,7 +222,7 @@ func (d *Detector) deliverPending(ctx context.Context, sinks sinkFunc, sub subsc
 			}
 			continue
 		}
-		if pending, err := d.Store.Pending(ctx, e.ID); err != nil || !pending {
+		if pending, err := d.Store.Pending(ctx, e); err != nil || !pending {
 			if err != nil {
 				d.Log.Warn("cannot read event", "event", e.ID, "error", err)
 			}
@@ -233,7 +237,7 @@ func (d *Detector) deliverPending(ctx context.Context, sinks sinkFunc, sub subsc
 			if errors.As(err, &noAnswer) || errors.Is(err, ErrUnavailable) {
 				stop[e.Trigger] = time.Time{}
 			}
-			err = d.Store.MarkFailed(ctx, e.ID, err)
+			err = d.Store.MarkFailed(ctx, e, err, errors.Is(err, ErrPermanent), now())
 		} else {
 			err = d.Store.MarkDelivered(ctx, e.ID)
 		}

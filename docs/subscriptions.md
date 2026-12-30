@@ -225,9 +225,10 @@ of events per status, the sinks and a count of connectors. `events` and
 only read.
 
 An event's status is `shadow` (recorded in Shadow mode, or cancelled by
-archiving), `pending` (waiting to be sent) or `delivered`. A notice is one of
+archiving), `pending` (waiting to be sent), `delivered` or `failed`
+([manual retry required](huginn.md#delivery-and-retries)). A notice is one of
 `subscription_paused`, `cursor_expired`, `connector_revoked`,
-`watch_expiring`, `watch_expired`, `watch_failed` and `push_failed`.
+`watch_expiring`, `watch_expired`, `watch_failed`, `push_failed` and `delivery_failed`.
 
 `events` also shows the sender, subject, automatic reply and received time.
 [`gna health`](health.md) shows when polling worked over a period.

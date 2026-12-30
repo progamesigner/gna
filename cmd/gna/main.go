@@ -61,7 +61,8 @@ const usage = `Usage: gna <command>
   subscription check                      validate active subscriptions and show their sinks
   poll --once --dry-run                   read each subscription once; no cursor moves, nothing is sent
   status                                  subscriptions with cursors and event counts, sinks, connectors
-  events [--identity NAME] [--subscription SLUG] [--status shadow|pending|delivered] [--limit N]
+  events [--identity NAME] [--subscription SLUG] [--status shadow|pending|delivered|failed] [--limit N]
+  events retry --identity NAME --id ID
   notices [--identity NAME] [--limit N]
   health [--identity NAME] [--from TIME] [--to TIME]
                                           when polling worked and when it did not, for the last
@@ -112,6 +113,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case "status":
 		return app.status(ctx, out)
 	case "events":
+		if cmd == "events retry" {
+			return app.retryEvent(ctx, args[2:], out)
+		}
 		return app.events(ctx, args[1:], out)
 	case "notices":
 		return app.notices(ctx, args[1:], out)
@@ -558,4 +562,21 @@ func (a *app) gmailLabels(ctx context.Context, args []string, out io.Writer) err
 		fmt.Fprintf(w, "%s\t%s\t%s\n", l.ID, l.Name, l.Type)
 	}
 	return w.Flush()
+}
+
+func (a *app) retryEvent(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("events retry", flag.ContinueOnError)
+	identity := fs.String("identity", "", "owner of the event")
+	id := fs.Int64("id", 0, "failed event id")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *identity == "" || *id <= 0 || fs.NArg() != 0 {
+		return errors.New("usage: gna events retry --identity NAME --id ID")
+	}
+	if err := a.db.RetryEvent(ctx, *identity, *id); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Event %d is pending again.\n", *id)
+	return nil
 }

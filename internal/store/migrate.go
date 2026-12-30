@@ -23,6 +23,7 @@ var migrations = []migration{
 	{2, sqlFile("0002_sync_health.sql")},
 	{3, sqlFile("0003_recovered_items.sql")},
 	{4, sqlFile("0004_gmail_watch.sql")},
+	{5, sqlFile("0005_delivery.sql")},
 }
 
 // SchemaVersion is the newest schema this build knows.

@@ -301,18 +301,20 @@ type Event struct {
 	SubscriptionID int64
 	Identity       string
 	// Subscription is the subscription's slug.
-	Subscription   string
-	Source         string
-	Account        string
-	Trigger        string
-	ObjectID       string
-	ItemIDs        []string
-	Position       string
-	IdempotencyKey string
-	Status         string
-	Attempts       int
-	LastError      string
-	CreatedAt      time.Time
+	Subscription      string
+	Source            string
+	Account           string
+	Trigger           string
+	ObjectID          string
+	ItemIDs           []string
+	Position          string
+	IdempotencyKey    string
+	Status            string
+	Attempts          int
+	PermanentFailures int
+	NextAttemptAt     time.Time
+	LastError         string
+	CreatedAt         time.Time
 	// Details are those of the item received last that is not an automatic reply, or of the
 	// last when all are, so an automatic reply never hides a person's.
 	Details
@@ -320,6 +322,7 @@ type Event struct {
 
 const (
 	StatusShadow    = "shadow"
+	StatusFailed    = "failed"
 	StatusPending   = "pending"
 	StatusDelivered = "delivered"
 )
@@ -452,7 +455,7 @@ func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event,
 	rows, err := s.db.QueryContext(ctx, s.q(`
 		SELECT e.id, e.subscription_id, s.identity, s.slug, s.source, e.account, e.trigger_name, e.object_id,
 			e.item_ids, e.position, e.idempotency_key, e.status, e.attempts, e.last_error, e.created_at,
-			e.sender, e.subject, e.auto_reply, e.received_at
+			e.sender, e.subject, e.auto_reply, e.received_at, e.permanent_failures, e.next_attempt_at
 		FROM event e JOIN subscription s ON s.id = e.subscription_id WHERE `+where), args...)
 	if err != nil {
 		return nil, err
@@ -462,15 +465,16 @@ func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event,
 	for rows.Next() {
 		var e Event
 		var items jsonText
-		var created, received stamp
+		var created, received, next stamp
 		if err := rows.Scan(&e.ID, &e.SubscriptionID, &e.Identity, &e.Subscription, &e.Source, &e.Account, &e.Trigger,
 			&e.ObjectID, &items, &e.Position, &e.IdempotencyKey, &e.Status, &e.Attempts, &e.LastError, &created,
-			&e.Sender, &e.Subject, &e.AutoReply, &received); err != nil {
+			&e.Sender, &e.Subject, &e.AutoReply, &received, &e.PermanentFailures, &next); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(items, &e.ItemIDs); err != nil {
 			return nil, err
 		}
+		e.NextAttemptAt = next.Time
 		e.CreatedAt, e.ReceivedAt = created.Time, received.Time
 		out = append(out, e)
 	}
@@ -516,14 +520,15 @@ func (s *Store) EventCounts(ctx context.Context) (map[int64]map[string]int, erro
 	return out, rows.Err()
 }
 
-func (s *Store) PendingEvents(ctx context.Context, subscriptionID int64) ([]Event, error) {
-	return s.events(ctx, `e.subscription_id = ? AND e.status = ? ORDER BY e.id`, subscriptionID, StatusPending)
+func (s *Store) PendingEvents(ctx context.Context, subscriptionID int64, now time.Time) ([]Event, error) {
+	return s.events(ctx, `e.subscription_id = ? AND e.status = ?
+		AND (e.next_attempt_at IS NULL OR e.next_attempt_at <= ?) ORDER BY e.id`, subscriptionID, StatusPending, s.ts(now))
 }
 
 // Pending says whether an event still waits to be sent; archiving can cancel it meanwhile.
-func (s *Store) Pending(ctx context.Context, id int64) (bool, error) {
+func (s *Store) Pending(ctx context.Context, e Event) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM event WHERE id = ? AND status = ?`), id, StatusPending).Scan(&n)
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM event WHERE id = ? AND status = ? AND attempts = ?`), e.ID, StatusPending, e.Attempts).Scan(&n)
 	return n > 0, err
 }
 
@@ -531,18 +536,82 @@ func (s *Store) Pending(ctx context.Context, id int64) (bool, error) {
 func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
 	now := s.ts(time.Now())
 	_, err := s.exec(ctx, s.db, `UPDATE event SET status = ?, attempts = attempts + 1, last_error = '',
-		delivered_at = ?, updated_at = ? WHERE id = ? AND status <> ?`, StatusDelivered, now, now, id, StatusDelivered)
+		next_attempt_at = NULL, delivered_at = ?, updated_at = ? WHERE id = ? AND status <> ?`, StatusDelivered, now, now, id, StatusDelivered)
 	return err
 }
 
-func (s *Store) MarkFailed(ctx context.Context, id int64, cause error) error {
+const permanentFailureLimit = 3
+
+func (s *Store) MarkFailed(ctx context.Context, e Event, cause error, permanent bool, now time.Time) error {
 	msg := cause.Error()
-	if len(msg) > 500 {
-		msg = msg[:500]
+	if r := []rune(msg); len(r) > 500 {
+		msg = string(r[:500])
 	}
-	_, err := s.exec(ctx, s.db, `UPDATE event SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ? AND status = ?`,
-		msg, s.ts(time.Now()), id, StatusPending)
-	return err
+	if permanent {
+		e.PermanentFailures++
+	}
+	status := StatusPending
+	next := now.Add(min(time.Minute<<min(e.Attempts, 6), time.Hour))
+	if e.PermanentFailures >= permanentFailureLimit {
+		status = StatusFailed
+		next = time.Time{}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	n, err := s.exec(ctx, tx, `UPDATE event SET status = ?, attempts = attempts + 1, last_error = ?,
+		permanent_failures = ?, next_attempt_at = ?, updated_at = ?
+		WHERE id = ? AND status = ? AND attempts = ?`, status, msg, e.PermanentFailures, s.nullTS(next), s.ts(now), e.ID, StatusPending, e.Attempts)
+	if err != nil || n == 0 {
+		return err
+	}
+	if status != StatusFailed {
+		return tx.Commit()
+	}
+	notice := Notice{Kind: NoticeDeliveryFailed, SubscriptionID: e.SubscriptionID,
+		Detail: fmt.Sprintf("Event %d failed. Check the sink, then run gna events retry --identity %s --id %d", e.ID, e.Identity, e.ID)}
+	if err := s.insertNotice(ctx, tx, notice, now); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.logNotice(notice)
+	return nil
+}
+
+func (s *Store) RetryEvent(ctx context.Context, identity string, id int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var subID int64
+	query := `SELECT s.id FROM subscription s JOIN event e ON e.subscription_id = s.id
+		WHERE s.identity = ? AND s.status <> 'archived' AND e.id = ? AND e.status = 'failed'`
+	if s.postgres {
+		query += " FOR NO KEY UPDATE OF s"
+	}
+	err = tx.QueryRowContext(ctx, s.q(query), identity, id).Scan(&subID)
+	missing := errors.New("choose a failed event of this identity on a non-archived subscription")
+	if err == sql.ErrNoRows {
+		return missing
+	}
+	if err != nil {
+		return err
+	}
+	n, err := s.exec(ctx, tx, `UPDATE event SET status = 'pending', permanent_failures = 0,
+		next_attempt_at = NULL, last_error = '', updated_at = ?
+		WHERE id = ? AND subscription_id = ? AND status = 'failed'`, s.ts(time.Now()), id, subID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return missing
+	}
+	return tx.Commit()
 }
 
 const (
@@ -552,6 +621,7 @@ const (
 	NoticeWatchExpiring      = "watch_expiring"
 	NoticeWatchExpired       = "watch_expired"
 	NoticeWatchFailed        = "watch_failed"
+	NoticeDeliveryFailed     = "delivery_failed"
 	NoticePushFailed         = "push_failed"
 )
 

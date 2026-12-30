@@ -239,7 +239,7 @@ func TestEventsStoredUnderOldKeysAreNotRepeated(t *testing.T) {
 		if err != nil || len(again) != 1 || !slices.Equal(again[0].ItemIDs, []string{"m3"}) {
 			t.Fatalf("replay = %+v, %v", again, err)
 		}
-		pending, err := db.PendingEvents(ctx, sub.ID)
+		pending, err := db.PendingEvents(ctx, sub.ID, time.Now().Add(time.Minute))
 		if err != nil || len(pending) != 2 || pending[0].IdempotencyKey != old || pending[1].IdempotencyKey == old {
 			t.Fatalf("pending = %+v, %v", pending, err)
 		}
@@ -252,13 +252,13 @@ func TestEventDeliveryStatus(t *testing.T) {
 		db := storetest.Open(t, dsn)
 		sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
 		events, _ := db.Record(ctx, sub, []store.Change{{Item: "m1", Object: "t1"}, {Item: "m2", Object: "t2"}}, "1", time.Now(), store.StatusPending)
-		if err := db.MarkFailed(ctx, events[0].ID, errors.New("503")); err != nil {
+		if err := db.MarkFailed(ctx, events[0], errors.New("503"), false, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if err := db.MarkDelivered(ctx, events[1].ID); err != nil {
 			t.Fatal(err)
 		}
-		pending, _ := db.PendingEvents(ctx, sub.ID)
+		pending, _ := db.PendingEvents(ctx, sub.ID, time.Now().Add(time.Minute))
 		if len(pending) != 1 || pending[0].ID != events[0].ID || pending[0].Attempts != 1 || pending[0].LastError != "503" {
 			t.Fatalf("pending = %+v", pending)
 		}
@@ -329,7 +329,7 @@ func TestIdentitiesHaveSeparateLedgers(t *testing.T) {
 			if err != nil || c == nil || c.Position != identity {
 				t.Fatalf("cursor = %+v, %v", c, err)
 			}
-			got, err := db.PendingEvents(ctx, s.ID)
+			got, err := db.PendingEvents(ctx, s.ID, time.Now())
 			if err != nil || len(got) != 1 || got[0].Identity != identity {
 				t.Fatalf("pending = %+v, %v", got, err)
 			}
@@ -442,6 +442,60 @@ func TestNoticesNameTheirSubject(t *testing.T) {
 		if err != nil || len(ns) != 2 || ns[0].Identity != "personal" || ns[0].Subject != "billing" ||
 			ns[1].Subject != "google:me@example.com" || ns[1].At.IsZero() {
 			t.Fatalf("notices = %+v, %v", ns, err)
+		}
+	})
+}
+
+func TestFailedEventAndNoticeCommitTogether(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, dsn string) {
+		ctx := t.Context()
+		db := storetest.Open(t, dsn)
+		sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+		events, err := db.Record(ctx, sub, []store.Change{{Item: "a", Object: "a"}}, "1", time.Now(), store.StatusPending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := func() store.Event {
+			ev, err := db.Events(ctx, sub.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ev[0]
+		}
+		fail := func(ev store.Event) error { return db.MarkFailed(ctx, ev, errors.New("404"), true, time.Now()) }
+		for range 2 {
+			if err := fail(read()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stale := read()
+		restore := blockNoticeInserts(t, dsn)
+		if err := fail(stale); err == nil {
+			t.Fatal("expected notice failure")
+		}
+		restore()
+		if got := read(); got.Attempts != 2 || got.Status != "pending" {
+			t.Fatalf("partial failure: %+v", got)
+		}
+		for range 2 {
+			if err := fail(stale); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ns, err := db.Notices(ctx)
+		if err != nil || len(ns) != 1 || read().Status != "failed" {
+			t.Fatalf("notices %+v, %v", ns, err)
+		}
+		r, err := db.SubscriptionByID(ctx, sub.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Status = "archived"
+		if _, err := db.UpdateSubscription(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		if db.RetryEvent(ctx, "personal", events[0].ID) == nil {
+			t.Fatal("retried archived event")
 		}
 	})
 }

@@ -131,6 +131,7 @@ func TestFailedDeliveryRetriesWithTheSameKey(t *testing.T) {
 		}
 
 		h.set(http.StatusAccepted)
+		e.d.DeliveryClock = func() time.Time { return time.Now().Add(time.Hour) }
 		e.tick(events(0))
 		r := h.requests()
 		if len(r) != 2 || r[0].key != r[1].key {
@@ -166,6 +167,7 @@ func TestOnlyHuginnsAnswerCountsAsDelivered(t *testing.T) {
 
 		e.useHuginn(h)
 		h.set(http.StatusOK)
+		e.d.DeliveryClock = func() time.Time { return time.Now().Add(time.Hour) }
 		e.tick(events(0))
 		if got := e.events()[0]; got.Status != store.StatusPending || got.LastError != "huginn: HTTP 200" {
 			t.Fatalf("after a 200: %+v", got)
@@ -207,6 +209,7 @@ func TestHungSinkDoesNotDelayDetection(t *testing.T) {
 		// Nothing is given up: every event arrives once Huginn answers.
 		h := newFakeHuginn(t)
 		e.useHuginn(h)
+		e.d.DeliveryClock = func() time.Time { return time.Now().Add(time.Hour) }
 		e.tick(events(0))
 		if r := h.requests(); len(r) != 3 {
 			t.Fatalf("requests = %+v", r)
@@ -317,6 +320,7 @@ func TestPendingEventsKeepTheirTrigger(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.set(http.StatusAccepted)
+		e.d.DeliveryClock = func() time.Time { return time.Now().Add(time.Hour) }
 		e.tick(events(0))
 		got := h.requests()
 		if last := got[len(got)-1]; last.path != "POST /v1/triggers/gmail-billing" {
@@ -369,6 +373,72 @@ func TestEnablingSinkNeverSendsShadowItemsOnReplay(t *testing.T) {
 		if len(got) != 2 || got[0].Status != store.StatusShadow || got[0].Attempts != 0 ||
 			!slices.Equal(got[0].ItemIDs, []string{old}) || got[1].Status != store.StatusDelivered {
 			t.Fatalf("unexpected event history for %s and %s", old, reply)
+		}
+	})
+}
+
+func TestDeliveryBackoffSurvivesRestart(t *testing.T) {
+	each(t, func(e *env) {
+		h := newFakeHuginn(e.t)
+		h.set(404)
+		e.useHuginn(h)
+		e.tick(baseline)
+		e.pend("a")
+		e.tick(events(0))
+		e.db.Close()
+		e.open()
+		e.useHuginn(h)
+		e.tick(events(0))
+		if len(h.requests()) != 1 {
+			e.t.Fatal("retried immediately after restart")
+		}
+	})
+}
+
+func TestDeliveryFailureBudget(t *testing.T) {
+	each(t, func(e *env) {
+		t := e.t
+		h := newFakeHuginn(t)
+		e.useHuginn(h)
+		now := time.Now().UTC().Truncate(time.Second)
+		e.d.DeliveryClock = func() time.Time { return now }
+		e.tick(baseline)
+		e.pend("a")
+		for i, status := range []int{408, 429, 500, 503, 502, 504, 500, 500, 500, 500, 400, 401, 404} {
+			h.set(status)
+			e.tick(events(0))
+			got := e.events()[0]
+			if got.Attempts != i+1 {
+				t.Fatalf("attempt %d: %+v", i+1, got)
+			}
+			if status == 404 {
+				break
+			}
+			due := now.Add(min(time.Minute<<i, time.Hour))
+			if got.Status != "pending" || !got.NextAttemptAt.Equal(due) {
+				t.Fatalf("want pending until %v, got %+v", due, got)
+			}
+			now = due.Add(-time.Millisecond)
+			e.tick(events(0))
+			if len(h.requests()) != i+1 {
+				t.Fatal("early retry")
+			}
+			now = due
+		}
+		h.set(202)
+		now = now.Add(time.Hour)
+		e.tick(events(0))
+		ev := e.events()[0]
+		ns, err := e.db.Notices(e.ctx)
+		if err != nil || len(ns) != 1 || ns[0].Kind != "delivery_failed" || ns[0].Identity != e.sub.Identity || ev.Status != "failed" || !ev.NextAttemptAt.IsZero() {
+			t.Fatalf("event %+v notices %+v err %v", ev, ns, err)
+		}
+		if err := e.db.RetryEvent(e.ctx, e.sub.Identity, ev.ID); err != nil {
+			t.Fatal(err)
+		}
+		e.tick(events(0))
+		if got := e.events()[0]; got.Status != "delivered" || got.PermanentFailures != 0 || got.Attempts != 14 || h.requests()[13].key != h.requests()[0].key {
+			t.Fatalf("retry: %+v", got)
 		}
 	})
 }

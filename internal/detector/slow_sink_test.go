@@ -72,6 +72,7 @@ func TestUnavailableSinkCostsOneRequestAfterDetection(t *testing.T) {
 				}
 
 				h.set(http.StatusAccepted)
+				e.d.DeliveryClock = func() time.Time { return time.Now().Add(time.Hour) }
 				e.tick(events(0))
 				if got := objects(h.requests()); !slices.Equal(got, []string{"1", "1", "2", "3", "4"}) {
 					t.Fatalf("after recovery Huginn got %v", got)
