@@ -87,6 +87,9 @@ func (s *Store) migrateOne(ctx context.Context) (done bool, err error) {
 		}
 	}()
 	if s.postgres {
+		if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
+			return false, err
+		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLock); err != nil {
 			return false, err
 		}

@@ -54,6 +54,8 @@ beside it. Back them up together. Other `gna` commands can use the file while
 Every command that opens the database first brings its tables up to date.
 Upgrades only go forward, so back up the database before you run a newer
 version. An older `gna` refuses a database that a newer one has upgraded.
+PostgreSQL waits up to three seconds for each migration lock. If a lock times out,
+retry the command after the blocking transaction finishes.
 
 Do not restore that backup to go back from 0.1.1 to 0.1.0. Since 0.1.1 the
 event keys contain the subscription's id, so 0.1.0 would report the mail since
