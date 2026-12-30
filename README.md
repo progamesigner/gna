@@ -35,11 +35,15 @@ and put it on your PATH. From a checkout with Go 1.27.5 or newer you can run
 
 ### Try it without an account
 
-These commands use a POSIX shell. They create an empty SQLite database in a
-temporary directory and contact nothing.
+Start a temporary PostgreSQL 18 server with Docker in a POSIX shell. This
+example uses port 55432 on the loopback interface and a test password.
+You can try Gná without connecting to Google or Huginn.
 
 ```sh
-export GNA_DATABASE_URL="$(mktemp -d)/gna.db"
+docker run --rm -d --name gna-demo -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_DB=gna -e POSTGRES_PASSWORD=test postgres:18
+until docker exec gna-demo pg_isready -h 127.0.0.1 -U postgres -d gna; do sleep 1; done
+export GNA_DATABASE_URL='postgres://postgres:test@127.0.0.1:55432/gna?sslmode=disable'
 export GNA_SECRET_KEY="$(gna key generate)"
 gna status
 ```
@@ -60,10 +64,12 @@ Watches:
 No Gmail watches (polling-only mode).
 ```
 
+Stop the demo with `docker stop gna-demo`. This deletes the demo database.
+
 ### Watch a label
 
-For real use, point `GNA_DATABASE_URL` at a permanent path and keep
-`GNA_SECRET_KEY` somewhere safe. The key encrypts the tokens in the database.
+For real use, point `GNA_DATABASE_URL` at a persistent PostgreSQL database
+and keep `GNA_SECRET_KEY` somewhere safe. The key encrypts the tokens in the database.
 If you lose it, Gná cannot read them and you have to authorize every account
 again.
 
@@ -139,7 +145,7 @@ and connectors within a minute and needs no restart.
 | Watch a label, change or stop a subscription, and know what is reported and what is missed | [Subscriptions and detection](docs/subscriptions.md) |
 | Find out when polling worked over a period, and when it did not and why | [Sync health](docs/health.md) |
 | Send events to Huginn, see the request it receives, or go back to Shadow mode | [Sending events to Huginn](docs/huginn.md) |
-| Set the environment, choose a database, run the container and upgrade | [Deployment](docs/deployment.md) |
+| Set the environment, configure PostgreSQL, run the container and upgrade | [Deployment](docs/deployment.md) |
 | Change the code, run the checks or cut a release | [Development](docs/development.md) |
 | Change the code with a coding agent | [AGENTS.md](AGENTS.md) |
 
@@ -153,7 +159,8 @@ go vet ./...
 go test -race ./...
 ```
 
-The tests use a fake Google and a fake Huginn and call no real service.
+Tests use a fake Google and a fake Huginn. Database tests are skipped unless
+you set `GNA_TEST_POSTGRES_URL` to a test database before running them.
 [Development](docs/development.md) covers the PostgreSQL tests and the rest
 of what CI runs.
 

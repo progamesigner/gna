@@ -23,160 +23,144 @@ func from(sender, subject string, more ...string) [][2]string {
 }
 
 func TestEventsCarrySenderSubjectAndDate(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		var logs bytes.Buffer
-		e.d.Log = slog.New(slog.NewTextHandler(&logs, nil))
-		e.tick(baseline)
-		date := time.Now().Add(-time.Minute).Truncate(time.Second)
-		id := e.gmail.Add("thread-a", []string{label}, date)
-		e.gmail.SetHeaders(id, from("Ann <ann@example.com>", "Your invoice")...)
-		e.tick(events(1))
-		got := e.events()[0]
-		if got.Sender != "Ann <ann@example.com>" || got.Subject != "Your invoice" || got.AutoReply != store.AutoReplyNo || !got.ReceivedAt.Equal(date) {
-			t.Fatalf("event = %+v", got)
-		}
-		if l := logs.String(); !strings.Contains(l, "detected") || strings.Contains(l, "ann@") || strings.Contains(l, "invoice") {
-			t.Fatalf("log = %s", l)
-		}
-	})
+	e := newEnv(t)
+	var logs bytes.Buffer
+	e.d.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	e.tick(baseline)
+	date := time.Now().Add(-time.Minute).Truncate(time.Second)
+	id := e.gmail.Add("thread-a", []string{label}, date)
+	e.gmail.SetHeaders(id, from("Ann <ann@example.com>", "Your invoice")...)
+	e.tick(events(1))
+	got := e.events()[0]
+	if got.Sender != "Ann <ann@example.com>" || got.Subject != "Your invoice" || got.AutoReply != store.AutoReplyNo || !got.ReceivedAt.Equal(date) {
+		t.Fatalf("event = %+v", got)
+	}
+	if l := logs.String(); !strings.Contains(l, "detected") || strings.Contains(l, "ann@") || strings.Contains(l, "invoice") {
+		t.Fatalf("log = %s", l)
+	}
 }
 
 // An automatic reply that comes with a person's must not hide it.
 func TestAnEventDescribesTheNewestMessageAPersonMayHaveSent(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		add := func(thread, sender string, more ...string) {
-			e.gmail.SetHeaders(e.gmail.Add(thread, []string{label}, time.Time{}), from(sender, "Re: case", more...)...)
-		}
-		add("mixed", "old@example.com")
-		add("mixed", "person@example.com")
-		add("mixed", "robot@example.com", "Auto-Submitted", "auto-replied")
-		add("auto", "robot1@example.com", "Auto-Submitted", "auto-replied")
-		add("auto", "robot2@example.com", "Auto-Submitted", "auto-replied")
-		e.tick(events(2))
-		got := e.events()
-		if got[0].Sender != "person@example.com" || got[0].AutoReply != store.AutoReplyNo || len(got[0].ItemIDs) != 3 ||
-			got[1].Sender != "robot2@example.com" || got[1].AutoReply != store.AutoReplyYes {
-			t.Fatalf("events = %+v", got)
-		}
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	add := func(thread, sender string, more ...string) {
+		e.gmail.SetHeaders(e.gmail.Add(thread, []string{label}, time.Time{}), from(sender, "Re: case", more...)...)
+	}
+	add("mixed", "old@example.com")
+	add("mixed", "person@example.com")
+	add("mixed", "robot@example.com", "Auto-Submitted", "auto-replied")
+	add("auto", "robot1@example.com", "Auto-Submitted", "auto-replied")
+	add("auto", "robot2@example.com", "Auto-Submitted", "auto-replied")
+	e.tick(events(2))
+	got := e.events()
+	if got[0].Sender != "person@example.com" || got[0].AutoReply != store.AutoReplyNo || len(got[0].ItemIDs) != 3 ||
+		got[1].Sender != "robot2@example.com" || got[1].AutoReply != store.AutoReplyYes {
+		t.Fatalf("events = %+v", got)
+	}
 }
 
 func TestOddHeadersDoNotDropTheEvent(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		e.gmail.Add("none", []string{label}, time.Time{})
-		e.gmail.SetHeaders(e.gmail.Add("odd", []string{label}, time.Time{}),
-			from("\x00\xff<<", strings.Repeat("\u202e字\x00", 2000), "Auto-Submitted", "\x01")...)
-		gone := e.gmail.Add("gone", []string{label}, time.Time{})
-		e.gmail.FailMessage(gone, 404)
-		e.tick(events(3))
-		for _, ev := range e.events() {
-			if ev.AutoReply != store.AutoReplyUnknown {
-				t.Fatalf("event = %+v", ev)
-			}
+	e := newEnv(t)
+	e.tick(baseline)
+	e.gmail.Add("none", []string{label}, time.Time{})
+	e.gmail.SetHeaders(e.gmail.Add("odd", []string{label}, time.Time{}),
+		from("\x00\xff<<", strings.Repeat("\u202e字\x00", 2000), "Auto-Submitted", "\x01")...)
+	gone := e.gmail.Add("gone", []string{label}, time.Time{})
+	e.gmail.FailMessage(gone, 404)
+	e.tick(events(3))
+	for _, ev := range e.events() {
+		if ev.AutoReply != store.AutoReplyUnknown {
+			t.Fatalf("event = %+v", ev)
 		}
-	})
+	}
 }
 
 // A message whose headers cannot be read is retried, but holds nothing back for long.
 func TestUnreadableHeadersDelayAnEventOnlyUntilTheOutageThreshold(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		id := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		e.gmail.SetHeaders(id, from("ann@example.com", "x")...)
-		e.gmail.FailMessage(id, 500)
-		if _, err := e.d.Tick(e.ctx, e.sub); err == nil || len(e.events()) != 0 {
-			t.Fatalf("err = %v, events = %+v", err, e.events())
-		}
-		c, err := e.db.Cursor(e.ctx, e.sub.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(-store.DefaultOutageAfter)); err != nil {
-			t.Fatal(err)
-		}
-		e.tick(events(1))
-		if got := e.events()[0]; got.Sender != "" || got.AutoReply != store.AutoReplyUnknown {
-			t.Fatalf("event = %+v", got)
-		}
-		e.gmail.FailMessage(id, 0)
-		e.tick(events(0))
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	id := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	e.gmail.SetHeaders(id, from("ann@example.com", "x")...)
+	e.gmail.FailMessage(id, 500)
+	if _, err := e.d.Tick(e.ctx, e.sub); err == nil || len(e.events()) != 0 {
+		t.Fatalf("err = %v, events = %+v", err, e.events())
+	}
+	c, err := e.db.Cursor(e.ctx, e.sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(-store.DefaultOutageAfter)); err != nil {
+		t.Fatal(err)
+	}
+	e.tick(events(1))
+	if got := e.events()[0]; got.Sender != "" || got.AutoReply != store.AutoReplyUnknown {
+		t.Fatalf("event = %+v", got)
+	}
+	e.gmail.FailMessage(id, 0)
+	e.tick(events(0))
 }
 
 func TestAResyncedEventCarriesDetails(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		e.gmail.SetHeaders(e.gmail.Add("thread-a", []string{label}, time.Time{}), from("ann@example.com", "Hi")...)
-		e.gmail.ExpireHistory()
-		e.tick(events(1))
-		if got := e.events()[0]; got.Sender != "ann@example.com" || got.Subject != "Hi" || got.ReceivedAt.IsZero() {
-			t.Fatalf("event = %+v", got)
-		}
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	e.gmail.SetHeaders(e.gmail.Add("thread-a", []string{label}, time.Time{}), from("ann@example.com", "Hi")...)
+	e.gmail.ExpireHistory()
+	e.tick(events(1))
+	if got := e.events()[0]; got.Sender != "ann@example.com" || got.Subject != "Hi" || got.ReceivedAt.IsZero() {
+		t.Fatalf("event = %+v", got)
+	}
 }
 
 // Messages Gmail refuses for good are reported without details, the others with theirs.
 func TestRefusedMessagesHoldNothingBack(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		refused := []int{0, 400, 0, 404, 410, 422, 0}
-		for i, status := range refused {
-			id := e.gmail.Add("", []string{label}, time.Time{})
-			e.gmail.SetHeaders(id, from("ann@example.com", strconv.Itoa(i))...)
-			e.gmail.FailMessage(id, status)
+	e := newEnv(t)
+	e.tick(baseline)
+	refused := []int{0, 400, 0, 404, 410, 422, 0}
+	for i, status := range refused {
+		id := e.gmail.Add("", []string{label}, time.Time{})
+		e.gmail.SetHeaders(id, from("ann@example.com", strconv.Itoa(i))...)
+		e.gmail.FailMessage(id, status)
+	}
+	e.tick(events(len(refused)))
+	for i, got := range e.events() {
+		if refused[i] == 0 && got.Subject != strconv.Itoa(i) ||
+			refused[i] != 0 && (got.Sender != "" || got.AutoReply != store.AutoReplyUnknown || !got.ReceivedAt.IsZero()) {
+			t.Fatalf("HTTP %d: event = %+v", refused[i], got)
 		}
-		e.tick(events(len(refused)))
-		for i, got := range e.events() {
-			if refused[i] == 0 && got.Subject != strconv.Itoa(i) ||
-				refused[i] != 0 && (got.Sender != "" || got.AutoReply != store.AutoReplyUnknown || !got.ReceivedAt.IsZero()) {
-				t.Fatalf("HTTP %d: event = %+v", refused[i], got)
-			}
-		}
-	})
+	}
 }
 
 // Lost access is not a problem of one message: the event waits, however late it is.
 func TestAnUnauthorizedMessageReadKeepsTheEventForLater(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		id := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		e.gmail.FailMessage(id, 401)
-		c, err := e.db.Cursor(e.ctx, e.sub.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(-time.Hour)); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.d.Tick(e.ctx, e.sub); err == nil || len(e.events()) != 0 {
-			t.Fatalf("err = %v, events = %+v", err, e.events())
-		}
-		e.gmail.FailMessage(id, 0)
-		e.tick(events(1))
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	id := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	e.gmail.FailMessage(id, 401)
+	c, err := e.db.Cursor(e.ctx, e.sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Tick(e.ctx, e.sub); err == nil || len(e.events()) != 0 {
+		t.Fatalf("err = %v, events = %+v", err, e.events())
+	}
+	e.gmail.FailMessage(id, 0)
+	e.tick(events(1))
 }
 
 func TestReceivedAtIgnoresTheDateHeader(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		date := time.Now().Add(-time.Minute).Truncate(time.Second)
-		id := e.gmail.Add("thread-a", []string{label}, date)
-		e.gmail.SetHeaders(id, from("ann@example.com", "x", "Date", "Mon, 1 Jan 2001 00:00:00 +0000")...)
-		e.tick(events(1))
-		if got := e.events()[0]; !got.ReceivedAt.Equal(date) {
-			t.Fatalf("received %v, want %v", got.ReceivedAt, date)
-		}
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	date := time.Now().Add(-time.Minute).Truncate(time.Second)
+	id := e.gmail.Add("thread-a", []string{label}, date)
+	e.gmail.SetHeaders(id, from("ann@example.com", "x", "Date", "Mon, 1 Jan 2001 00:00:00 +0000")...)
+	e.tick(events(1))
+	if got := e.events()[0]; !got.ReceivedAt.Equal(date) {
+		t.Fatalf("received %v, want %v", got.ReceivedAt, date)
+	}
 }
 
 func TestHuginnPayloadCarriesDetailsOnlyInTheContext(t *testing.T) {
@@ -204,41 +188,37 @@ func TestHuginnPayloadCarriesDetailsOnlyInTheContext(t *testing.T) {
 
 // Labelling an old message after a new one arrived must not make the event describe the old one.
 func TestAnEventDescribesTheNewestMessageNotTheLatestLabel(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		old := e.gmail.Add("thread", []string{"INBOX"}, time.Now().Add(-24*time.Hour))
-		e.gmail.SetHeaders(old, from("old@example.com", "old")...)
-		e.tick(baseline)
-		fresh := e.gmail.Add("thread", []string{label}, time.Time{})
-		e.gmail.SetHeaders(fresh, from("new@example.com", "new")...)
-		e.gmail.AddLabel(old, label)
-		e.tick(events(1))
-		got := e.events()[0]
-		if got.Subject != "new" || !slices.Equal(got.ItemIDs, []string{fresh, old}) || !strings.HasSuffix(got.IdempotencyKey, ":thread:"+old) {
-			t.Fatalf("event = %+v", got)
-		}
-	})
+	e := newEnv(t)
+	old := e.gmail.Add("thread", []string{"INBOX"}, time.Now().Add(-24*time.Hour))
+	e.gmail.SetHeaders(old, from("old@example.com", "old")...)
+	e.tick(baseline)
+	fresh := e.gmail.Add("thread", []string{label}, time.Time{})
+	e.gmail.SetHeaders(fresh, from("new@example.com", "new")...)
+	e.gmail.AddLabel(old, label)
+	e.tick(events(1))
+	got := e.events()[0]
+	if got.Subject != "new" || !slices.Equal(got.ItemIDs, []string{fresh, old}) || !strings.HasSuffix(got.IdempotencyKey, ":thread:"+old) {
+		t.Fatalf("event = %+v", got)
+	}
 }
 
 // A resync that starts from a sync dated in the future cannot know what it missed.
 func TestAResyncAfterTheClockWentBackPromisesNothing(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		c, err := e.db.Cursor(e.ctx, e.sub.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(3*time.Hour)); err != nil {
-			t.Fatal(err)
-		}
-		e.gmail.Add("t", []string{label}, time.Time{})
-		e.gmail.ExpireHistory()
-		e.tick(events(1))
-		got, err := e.db.Outages(e.ctx, e.sub.ID, time.Now().Add(-time.Minute), time.Now().Add(time.Minute))
-		if i := slices.IndexFunc(got, func(o store.Outage) bool { return slices.Contains(o.Causes, store.CauseCursorExpired) }); err != nil ||
-			i < 0 || got[i].Recovered != store.RecoveredNone || !slices.Contains(got[i].Causes, store.CauseClockBack) {
-			t.Fatalf("outages = %+v, %v", got, err)
-		}
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	c, err := e.db.Cursor(e.ctx, e.sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	e.gmail.Add("t", []string{label}, time.Time{})
+	e.gmail.ExpireHistory()
+	e.tick(events(1))
+	got, err := e.db.Outages(e.ctx, e.sub.ID, time.Now().Add(-time.Minute), time.Now().Add(time.Minute))
+	if i := slices.IndexFunc(got, func(o store.Outage) bool { return slices.Contains(o.Causes, store.CauseCursorExpired) }); err != nil ||
+		i < 0 || got[i].Recovered != store.RecoveredNone || !slices.Contains(got[i].Causes, store.CauseClockBack) {
+		t.Fatalf("outages = %+v, %v", got, err)
+	}
 }

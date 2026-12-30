@@ -23,14 +23,14 @@ func sinkAAD(identity, trigger string) string { return "sink:" + identity + ":" 
 
 // PutSink stores (or replaces) the sink for identity and trigger, with its token.
 func (s *Store) PutSink(ctx context.Context, identity, trigger, kind, baseURL, token string) error {
-	now := s.ts(time.Now())
-	_, err := s.exec(ctx, s.db, `
+	now := time.Now()
+	_, err := exec(ctx, s.db, `
 		INSERT INTO sink (identity, trigger_name, kind, base_url, sealed_token, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		VALUES ($1, $2, $3, $4, $5, $6, $6)
 		ON CONFLICT (identity, trigger_name) DO UPDATE SET
 			kind = excluded.kind, base_url = excluded.base_url, sealed_token = excluded.sealed_token,
 			updated_at = excluded.updated_at`,
-		identity, trigger, kind, baseURL, s.box.Seal(sinkAAD(identity, trigger), []byte(token)), now, now)
+		identity, trigger, kind, baseURL, s.box.Seal(sinkAAD(identity, trigger), []byte(token)), now)
 	return err
 }
 
@@ -39,17 +39,15 @@ func (s *Store) PutSink(ctx context.Context, identity, trigger, kind, baseURL, t
 func (s *Store) SinkToken(ctx context.Context, identity, trigger string) (Sink, string, error) {
 	k := Sink{Identity: identity, Trigger: trigger}
 	var sealed string
-	var created, updated stamp
-	err := s.db.QueryRowContext(ctx, s.q(`SELECT id, kind, base_url, sealed_token, created_at, updated_at
-		FROM sink WHERE identity = ? AND trigger_name = ?`), identity, trigger,
-	).Scan(&k.ID, &k.Kind, &k.BaseURL, &sealed, &created, &updated)
+	err := s.db.QueryRowContext(ctx, `SELECT id, kind, base_url, sealed_token, created_at, updated_at
+		FROM sink WHERE identity = $1 AND trigger_name = $2`, identity, trigger,
+	).Scan(&k.ID, &k.Kind, &k.BaseURL, &sealed, &k.CreatedAt, &k.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return k, "", ErrNotFound
 	}
 	if err != nil {
 		return k, "", err
 	}
-	k.CreatedAt, k.UpdatedAt = created.Time, updated.Time
 	token, err := s.box.Open(sinkAAD(identity, trigger), sealed)
 	return k, string(token), err
 }
@@ -65,18 +63,16 @@ func (s *Store) Sinks(ctx context.Context) ([]Sink, error) {
 	var out []Sink
 	for rows.Next() {
 		var k Sink
-		var created, updated stamp
-		if err := rows.Scan(&k.ID, &k.Identity, &k.Trigger, &k.Kind, &k.BaseURL, &created, &updated); err != nil {
+		if err := rows.Scan(&k.ID, &k.Identity, &k.Trigger, &k.Kind, &k.BaseURL, &k.CreatedAt, &k.UpdatedAt); err != nil {
 			return nil, err
 		}
-		k.CreatedAt, k.UpdatedAt = created.Time, updated.Time
 		out = append(out, k)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) RemoveSink(ctx context.Context, identity, trigger string) error {
-	n, err := s.exec(ctx, s.db, `DELETE FROM sink WHERE identity = ? AND trigger_name = ?`, identity, trigger)
+	n, err := exec(ctx, s.db, `DELETE FROM sink WHERE identity = $1 AND trigger_name = $2`, identity, trigger)
 	if err == nil && n == 0 {
 		err = ErrNotFound
 	}

@@ -20,18 +20,18 @@ func (s *Store) SetCredential(ctx context.Context, name string, v any) error {
 	if err != nil {
 		return err
 	}
-	now := s.ts(time.Now())
-	_, err = s.exec(ctx, s.db, `
-		INSERT INTO credential (name, sealed, created_at, updated_at) VALUES (?, ?, ?, ?)
+	now := time.Now()
+	_, err = exec(ctx, s.db, `
+		INSERT INTO credential (name, sealed, created_at, updated_at) VALUES ($1, $2, $3, $3)
 		ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at`,
-		name, s.box.Seal("credential:"+name, raw), now, now)
+		name, s.box.Seal("credential:"+name, raw), now)
 	return err
 }
 
 // Credential decrypts the value stored under name into out, or returns ErrNotFound.
 func (s *Store) Credential(ctx context.Context, name string, out any) error {
 	var sealed string
-	err := s.db.QueryRowContext(ctx, s.q(`SELECT sealed FROM credential WHERE name = ?`), name).Scan(&sealed)
+	err := s.db.QueryRowContext(ctx, `SELECT sealed FROM credential WHERE name = $1`, name).Scan(&sealed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -46,7 +46,7 @@ func (s *Store) Credential(ctx context.Context, name string, out any) error {
 }
 
 func (s *Store) DeleteCredential(ctx context.Context, name string) error {
-	n, err := s.exec(ctx, s.db, `DELETE FROM credential WHERE name = ?`, name)
+	n, err := exec(ctx, s.db, `DELETE FROM credential WHERE name = $1`, name)
 	if err == nil && n == 0 {
 		err = ErrNotFound
 	}
@@ -56,7 +56,7 @@ func (s *Store) DeleteCredential(ctx context.Context, name string) error {
 // HasCredential reports whether a credential with name is stored, without decrypting it.
 func (s *Store) HasCredential(ctx context.Context, name string) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM credential WHERE name = ?`), name).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM credential WHERE name = $1`, name).Scan(&n)
 	return n > 0, err
 }
 
@@ -112,16 +112,15 @@ func (s *Store) PutConnector(ctx context.Context, identity, kind, account string
 	now := time.Now()
 	c := Connector{Identity: identity, Kind: kind, Account: strings.ToLower(account), Scopes: scopes,
 		Status: ConnectorActive, VerifiedAt: now, CreatedAt: now}
-	ts := s.ts(now)
-	n, err := s.exec(ctx, s.db, `
+	n, err := exec(ctx, s.db, `
 		INSERT INTO connector (identity, kind, account, scopes, sealed_token, status, verified_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $7)
 		ON CONFLICT (kind, account) DO UPDATE SET
 			scopes = excluded.scopes, sealed_token = excluded.sealed_token, status = excluded.status,
 			verified_at = excluded.verified_at, updated_at = excluded.updated_at
 		WHERE connector.identity = excluded.identity`,
 		c.Identity, c.Kind, c.Account, string(scopesJSON), s.box.Seal("connector:"+c.Ref(), raw),
-		c.Status, ts, ts, ts)
+		c.Status, now)
 	if err != nil {
 		return Connector{}, err
 	}
@@ -139,15 +138,13 @@ const connectorColumns = `id, identity, kind, account, scopes, status, verified_
 
 func scanConnector(row interface{ Scan(...any) error }) (Connector, error) {
 	var c Connector
-	var scopes jsonText
-	var verified, created stamp
-	if err := row.Scan(&c.ID, &c.Identity, &c.Kind, &c.Account, &scopes, &c.Status, &verified, &created); err != nil {
+	var scopes []byte
+	if err := row.Scan(&c.ID, &c.Identity, &c.Kind, &c.Account, &scopes, &c.Status, &c.VerifiedAt, &c.CreatedAt); err != nil {
 		return c, err
 	}
 	if err := json.Unmarshal(scopes, &c.Scopes); err != nil {
 		return c, err
 	}
-	c.VerifiedAt, c.CreatedAt = verified.Time, created.Time
 	return c, nil
 }
 
@@ -158,7 +155,7 @@ func (s *Store) Connector(ctx context.Context, ref string) (Connector, error) {
 		return Connector{}, err
 	}
 	c, err := scanConnector(s.db.QueryRowContext(ctx,
-		s.q(`SELECT `+connectorColumns+` FROM connector WHERE kind = ? AND account = ?`), kind, account))
+		`SELECT `+connectorColumns+` FROM connector WHERE kind = $1 AND account = $2`, kind, account))
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, ErrNotFound
 	}
@@ -189,7 +186,7 @@ func (s *Store) ConnectorToken(ctx context.Context, ref string, out any) error {
 		return err
 	}
 	var sealed string
-	err = s.db.QueryRowContext(ctx, s.q(`SELECT sealed_token FROM connector WHERE kind = ? AND account = ?`), kind, account).Scan(&sealed)
+	err = s.db.QueryRowContext(ctx, `SELECT sealed_token FROM connector WHERE kind = $1 AND account = $2`, kind, account).Scan(&sealed)
 	if errors.Is(err, sql.ErrNoRows) || sealed == "" {
 		return ErrNotFound
 	}
@@ -215,7 +212,7 @@ func (s *Store) RevokeConnector(ctx context.Context, ref string, refused any) (b
 		return false, err
 	}
 	var sealed string
-	if err := s.db.QueryRowContext(ctx, s.q(`SELECT sealed_token FROM connector WHERE kind = ? AND account = ?`),
+	if err := s.db.QueryRowContext(ctx, `SELECT sealed_token FROM connector WHERE kind = $1 AND account = $2`,
 		kind, account).Scan(&sealed); err != nil || sealed == "" {
 		return false, err
 	}
@@ -223,9 +220,9 @@ func (s *Store) RevokeConnector(ctx context.Context, ref string, refused any) (b
 	if err != nil || !bytes.Equal(stored, token) {
 		return false, err
 	}
-	n, err := s.exec(ctx, s.db, `UPDATE connector SET status = ?, updated_at = ?
-		WHERE kind = ? AND account = ? AND sealed_token = ? AND status = ?`,
-		ConnectorRevoked, s.ts(time.Now()), kind, account, sealed, ConnectorActive)
+	n, err := exec(ctx, s.db, `UPDATE connector SET status = $1, updated_at = $2
+		WHERE kind = $3 AND account = $4 AND sealed_token = $5 AND status = $6`,
+		ConnectorRevoked, time.Now(), kind, account, sealed, ConnectorActive)
 	return n > 0, err
 }
 
@@ -236,14 +233,10 @@ func (s *Store) MarkConnector(ctx context.Context, ref, status string) error {
 	if err != nil {
 		return err
 	}
-	now := s.ts(time.Now())
-	query := `UPDATE connector SET status = ?, updated_at = ? WHERE kind = ? AND account = ? AND status <> 'removed'`
-	args := []any{status, now, kind, account}
-	if status == ConnectorActive {
-		query = `UPDATE connector SET status = ?, updated_at = ?, verified_at = ? WHERE kind = ? AND account = ? AND status <> 'removed'`
-		args = []any{status, now, now, kind, account}
-	}
-	n, err := s.exec(ctx, s.db, query, args...)
+	now := time.Now()
+	n, err := exec(ctx, s.db, `UPDATE connector SET status = $1, updated_at = $2,
+		verified_at = CASE WHEN $1 = $5 THEN $2 ELSE verified_at END
+		WHERE kind = $3 AND account = $4 AND status <> 'removed'`, status, now, kind, account, ConnectorActive)
 	if err == nil && n == 0 {
 		err = ErrNotFound
 	}
@@ -263,16 +256,16 @@ func (s *Store) RemoveConnector(ctx context.Context, ref string) (deleted bool, 
 	}
 	defer func() { _ = tx.Rollback() }()
 	var refs int
-	if err := tx.QueryRowContext(ctx, s.q(`SELECT
-		(SELECT count(*) FROM subscription WHERE connector_id = ?) + (SELECT count(*) FROM notice WHERE connector_id = ?)`),
-		c.ID, c.ID).Scan(&refs); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM subscription WHERE connector_id = $1) + (SELECT count(*) FROM notice WHERE connector_id = $1)`,
+		c.ID).Scan(&refs); err != nil {
 		return false, err
 	}
 	if refs == 0 {
-		_, err = s.exec(ctx, tx, `DELETE FROM connector WHERE id = ?`, c.ID)
+		_, err = exec(ctx, tx, `DELETE FROM connector WHERE id = $1`, c.ID)
 	} else {
-		_, err = s.exec(ctx, tx, `UPDATE connector SET status = ?, sealed_token = '', updated_at = ? WHERE id = ?`,
-			ConnectorRemoved, s.ts(time.Now()), c.ID)
+		_, err = exec(ctx, tx, `UPDATE connector SET status = $1, sealed_token = '', updated_at = $2 WHERE id = $3`,
+			ConnectorRemoved, time.Now(), c.ID)
 	}
 	if err != nil {
 		return false, err

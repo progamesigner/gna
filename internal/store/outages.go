@@ -95,11 +95,8 @@ func unnoticed(synced, now time.Time) *Outage {
 }
 
 // lockSubscription makes everything that opens or ends a subscription's outages take turns.
-func (s *Store) lockSubscription(ctx context.Context, tx *sql.Tx, id int64) error {
-	if !s.postgres {
-		return nil // SQLite already holds the write lock
-	}
-	_, err := s.exec(ctx, tx, `SELECT 1 FROM subscription WHERE id = ? FOR NO KEY UPDATE`, id)
+func lockSubscription(ctx context.Context, tx *sql.Tx, id int64) error {
+	_, err := exec(ctx, tx, `SELECT 1 FROM subscription WHERE id = $1 FOR NO KEY UPDATE`, id)
 	return err
 }
 
@@ -118,17 +115,14 @@ type Health struct {
 // their cursors and the outages since from. It is one snapshot: a poll that finishes
 // meanwhile shows in all of it or in none.
 func (s *Store) Health(ctx context.Context, identity string, from time.Time) ([]Health, error) {
-	opts := &sql.TxOptions{ReadOnly: true}
-	if s.postgres {
-		opts.Isolation = sql.LevelRepeatableRead // a SQLite read transaction already is a snapshot
-	}
+	opts := &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}
 	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	records, err := s.subscriptions(ctx, tx, `(CAST(? AS TEXT) = '' OR s.identity = ?) AND s.status <> 'archived'
-		ORDER BY s.identity, s.slug, s.id`, identity, identity)
+	records, err := s.subscriptions(ctx, tx, `($1 = '' OR s.identity = $1) AND s.status <> 'archived'
+		ORDER BY s.identity, s.slug, s.id`, identity)
 	if err != nil {
 		return nil, err
 	}
@@ -138,10 +132,10 @@ func (s *Store) Health(ctx context.Context, identity string, from time.Time) ([]
 		if h.Cursor, err = s.cursor(ctx, tx, r.ID); err != nil {
 			return nil, err
 		}
-		if h.Outages, err = s.outages(ctx, tx, `subscription_id = ? AND (ended_at IS NULL OR ended_at >= ?)`, r.ID, s.ts(from)); err != nil {
+		if h.Outages, err = s.outages(ctx, tx, `subscription_id = $1 AND (ended_at IS NULL OR ended_at >= $2)`, r.ID, from); err != nil {
 			return nil, err
 		}
-		if h.Catchups, err = s.catchups(ctx, tx, `subscription_id = ? AND recorded_at >= ?`, r.ID, s.ts(from)); err != nil {
+		if h.Catchups, err = s.catchups(ctx, tx, `subscription_id = $1 AND recorded_at >= $2`, r.ID, from); err != nil {
 			return nil, err
 		}
 		out = append(out, h)
@@ -151,13 +145,13 @@ func (s *Store) Health(ctx context.Context, identity string, from time.Time) ([]
 
 // Outages returns the subscription's outages that touch the time from from to to, oldest first.
 func (s *Store) Outages(ctx context.Context, subscriptionID int64, from, to time.Time) ([]Outage, error) {
-	return s.outages(ctx, s.db, `subscription_id = ? AND started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)`,
-		subscriptionID, s.ts(to), s.ts(from))
+	return s.outages(ctx, s.db, `subscription_id = $1 AND started_at <= $2 AND (ended_at IS NULL OR ended_at >= $3)`,
+		subscriptionID, to, from)
 }
 
 func (s *Store) outages(ctx context.Context, db querier, where string, args ...any) ([]Outage, error) {
-	rows, err := db.QueryContext(ctx, s.q(`SELECT id, started_at, ended_at, causes, detail, COALESCE(recovered, ''), recovered_items
-		FROM sync_outage WHERE `+where+` ORDER BY started_at, id`), args...)
+	rows, err := db.QueryContext(ctx, `SELECT id, started_at, ended_at, causes, detail, COALESCE(recovered, ''), recovered_items
+		FROM sync_outage WHERE `+where+` ORDER BY started_at, id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -165,22 +159,22 @@ func (s *Store) outages(ctx context.Context, db querier, where string, args ...a
 	var out []Outage
 	for rows.Next() {
 		var o Outage
-		var started, ended stamp
-		var causes jsonText
-		if err := rows.Scan(&o.ID, &started, &ended, &causes, &o.Detail, &o.Recovered, &o.RecoveredItems); err != nil {
+		var ended sql.NullTime
+		var causes []byte
+		if err := rows.Scan(&o.ID, &o.StartedAt, &ended, &causes, &o.Detail, &o.Recovered, &o.RecoveredItems); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(causes, &o.Causes); err != nil {
 			return nil, err
 		}
-		o.StartedAt, o.EndedAt = started.Time, ended.Time
+		o.EndedAt = ended.Time
 		out = append(out, o)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) openOutage(ctx context.Context, tx *sql.Tx, subscriptionID int64) (*Outage, error) {
-	open, err := s.outages(ctx, tx, `subscription_id = ? AND ended_at IS NULL`, subscriptionID)
+	open, err := s.outages(ctx, tx, `subscription_id = $1 AND ended_at IS NULL`, subscriptionID)
 	if err != nil || len(open) == 0 {
 		return nil, err
 	}
@@ -198,14 +192,14 @@ func (s *Store) saveOutage(ctx context.Context, tx *sql.Tx, subscriptionID int64
 	if detail := []rune(o.Detail); len(detail) > 500 {
 		o.Detail = string(detail[:500])
 	}
-	args := []any{string(causes), o.Detail, s.nullTS(o.EndedAt), nullText(o.Recovered), o.RecoveredItems, s.ts(now), s.ts(o.StartedAt)}
+	args := []any{string(causes), o.Detail, nullTS(o.EndedAt), nullText(o.Recovered), o.RecoveredItems, now, o.StartedAt}
 	if o.ID != 0 {
-		_, err := s.exec(ctx, tx, `UPDATE sync_outage SET causes = ?, detail = ?, ended_at = ?, recovered = ?, recovered_items = ?, updated_at = ?, started_at = ? WHERE id = ?`,
+		_, err := exec(ctx, tx, `UPDATE sync_outage SET causes = $1, detail = $2, ended_at = $3, recovered = $4, recovered_items = $5, updated_at = $6, started_at = $7 WHERE id = $8`,
 			append(args, o.ID)...)
 		return err
 	}
-	_, err := s.exec(ctx, tx, `INSERT INTO sync_outage (causes, detail, ended_at, recovered, recovered_items, updated_at, started_at, created_at, subscription_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, s.ts(now), subscriptionID)...)
+	_, err := exec(ctx, tx, `INSERT INTO sync_outage (causes, detail, ended_at, recovered, recovered_items, updated_at, started_at, created_at, subscription_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $6, $8)`, append(args, subscriptionID)...)
 	return err
 }
 
@@ -224,14 +218,14 @@ func (s *Store) Stall(ctx context.Context, subscriptionID int64, cause, detail s
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.lockSubscription(ctx, tx, subscriptionID); err != nil {
+	if err := lockSubscription(ctx, tx, subscriptionID); err != nil {
 		return err
 	}
 	var status string
-	var last, changed stamp
-	if err := tx.QueryRowContext(ctx, s.q(`SELECT s.status, s.updated_at, c.synced_at FROM subscription s
-		LEFT JOIN subscription_cursor c ON c.subscription_id = s.id WHERE s.id = ?`), subscriptionID,
-	).Scan(&status, &changed, &last); err != nil {
+	var last time.Time
+	if err := tx.QueryRowContext(ctx, `SELECT s.status, COALESCE(c.synced_at, s.updated_at) FROM subscription s
+		LEFT JOIN subscription_cursor c ON c.subscription_id = s.id WHERE s.id = $1`, subscriptionID,
+	).Scan(&status, &last); err != nil {
 		return err
 	}
 	if status != subscription.StatusActive {
@@ -242,13 +236,10 @@ func (s *Store) Stall(ctx context.Context, subscriptionID int64, cause, detail s
 		return err
 	}
 	if open == nil {
-		if last.IsZero() {
-			last = changed // it never synced since it was set up
-		}
-		if !s.Overdue(last.Time, now) {
+		if !s.Overdue(last, now) {
 			return nil
 		}
-		open = unnoticed(last.Time, now)
+		open = unnoticed(last, now)
 	} else if !open.StartedAt.After(now) && (cause == CauseNoPoll || slices.Contains(open.Causes, cause) && open.Detail == detail) {
 		return nil
 	}
@@ -297,8 +288,8 @@ func (s *Store) endOutage(ctx context.Context, tx *sql.Tx, sub subscription.Subs
 			return err
 		}
 	}
-	_, err = s.exec(ctx, tx, `UPDATE subscription SET tracked_since = ? WHERE id = ? AND (tracked_since IS NULL OR tracked_since > ?)`,
-		s.ts(at), sub.ID, s.ts(at))
+	_, err = exec(ctx, tx, `UPDATE subscription SET tracked_since = $1 WHERE id = $2 AND (tracked_since IS NULL OR tracked_since > $1)`,
+		at, sub.ID)
 	return err
 }
 

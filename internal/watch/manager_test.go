@@ -3,7 +3,6 @@ package watch_test
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -35,7 +34,7 @@ type fixture struct {
 
 // The tick only takes a baseline, which is enough to see that a worker runs.
 func newFixture(t *testing.T) *fixture {
-	db := storetest.Open(t, filepath.Join(t.TempDir(), "gna.db"))
+	db := storetest.Open(t, storetest.DSN(t))
 	f := &fixture{t: t, ctx: t.Context(), db: db}
 	tick := func(ctx context.Context, sub subscription.Subscription) (detector.Outcome, error) {
 		if c, _ := db.Cursor(ctx, sub.ID); c.Matches(sub) {
@@ -245,39 +244,37 @@ func TestUnavailableAccountPausesAndKeepsTheCursor(t *testing.T) {
 }
 
 func TestRemovedConnectorPausesSubscriptionWithoutTicking(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		db := storetest.Open(t, dsn)
-		ctx := t.Context()
-		storetest.Subscription(t, db, "personal", "billing", account, "L", "t")
-		if _, err := db.RemoveConnector(ctx, store.ConnectorRef("google", account)); err != nil {
-			t.Fatal(err)
+	db := storetest.Open(t, storetest.DSN(t))
+	ctx := t.Context()
+	storetest.Subscription(t, db, "personal", "billing", account, "L", "t")
+	if _, err := db.RemoveConnector(ctx, store.ConnectorRef("google", account)); err != nil {
+		t.Fatal(err)
+	}
+	google := &connector.Google{Store: db}
+	var ticks atomic.Int64
+	m := &watch.Manager{
+		FilterKeys: map[string]string{"gmail": "label"}, Store: db, Log: quiet,
+		Check: func(ctx context.Context, sub subscription.Subscription) error {
+			return google.Check(ctx, sub.Identity, sub.Account, []string{gmail.ScopeMetadata})
+		},
+		Tick: func(context.Context, subscription.Subscription) (detector.Outcome, error) {
+			ticks.Add(1)
+			return detector.Outcome{}, nil
+		},
+		Poll: time.Hour,
+	}
+	defer m.StopAll()
+	for range 2 {
+		if running := m.Reload(ctx); len(running) != 0 {
+			t.Fatalf("running = %v", running)
 		}
-		google := &connector.Google{Store: db}
-		var ticks atomic.Int64
-		m := &watch.Manager{
-			FilterKeys: map[string]string{"gmail": "label"}, Store: db, Log: quiet,
-			Check: func(ctx context.Context, sub subscription.Subscription) error {
-				return google.Check(ctx, sub.Identity, sub.Account, []string{gmail.ScopeMetadata})
-			},
-			Tick: func(context.Context, subscription.Subscription) (detector.Outcome, error) {
-				ticks.Add(1)
-				return detector.Outcome{}, nil
-			},
-			Poll: time.Hour,
-		}
-		defer m.StopAll()
-		for range 2 {
-			if running := m.Reload(ctx); len(running) != 0 {
-				t.Fatalf("running = %v", running)
-			}
-		}
-		if m.Worker("personal", "billing") != nil || ticks.Load() != 0 {
-			t.Fatal("subscription without a connector started a worker")
-		}
-		notices, err := db.Notices(ctx)
-		if err != nil || len(notices) != 1 || notices[0].Identity != "personal" || notices[0].Kind != store.NoticeSubscriptionPaused ||
-			!strings.Contains(notices[0].Detail, "removed") {
-			t.Fatalf("notices = %+v, %v", notices, err)
-		}
-	})
+	}
+	if m.Worker("personal", "billing") != nil || ticks.Load() != 0 {
+		t.Fatal("subscription without a connector started a worker")
+	}
+	notices, err := db.Notices(ctx)
+	if err != nil || len(notices) != 1 || notices[0].Identity != "personal" || notices[0].Kind != store.NoticeSubscriptionPaused ||
+		!strings.Contains(notices[0].Detail, "removed") {
+		t.Fatalf("notices = %+v, %v", notices, err)
+	}
 }

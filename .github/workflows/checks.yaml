@@ -62,8 +62,7 @@ jobs:
     - run: test "$(docker run --rm gna:test version)" = "v$(cat VERSION)"
     - run: |
         export GNA_SECRET_KEY="$(docker run --rm gna:test key generate)"
-        for storage in "" "-v gna-test:/data" "--read-only --tmpfs /data:uid=65532,gid=65532"; do
-          for cmd in "connector list" "subscription list" status; do
-            docker run --rm $storage -e GNA_SECRET_KEY gna:test $cmd
-          done
+        export GNA_DATABASE_URL="$GNA_TEST_POSTGRES_URL"
+        for cmd in "connector list" "subscription list" status; do
+          docker run --rm --network host --read-only -e GNA_DATABASE_URL -e GNA_SECRET_KEY gna:test $cmd
         done

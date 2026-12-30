@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -72,103 +71,99 @@ func mustContain(t *testing.T, got string, want ...string) {
 // Check and a dry run from the command line, around one real tick: the dry run never
 // moves the cursor, records an event or reaches the sink.
 func TestCheckAndDryRun(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		ctx := t.Context()
-		db := h.a.db
-		if _, err := db.PutConnector(ctx, "company", connector.KindGoogle, "work@example.com", nil, oauth.Grant{RefreshToken: "x"}); err != nil {
-			t.Fatal(err)
-		}
-		storetest.Subscription(t, db, "company", "work", "work@example.com", "L", "gmail-work")
-		if _, err := db.RemoveConnector(ctx, "google:work@example.com"); err != nil {
-			t.Fatal(err)
-		}
-		out := h.run(true, func(b *bytes.Buffer) error { return h.a.subscriptionCheck(ctx, b) })
-		mustContain(t, out, "ok", "personal:billing", "shadow (no sink for this identity and trigger)",
-			"paused", "company:work", "google:work@example.com is removed")
-		if err := db.PutSink(ctx, "personal", "gmail-billing", "huginn", "https://huginn.example", "tok"); err != nil {
-			t.Fatal(err)
-		}
-		r, _ := db.SubscriptionBySlug(ctx, "company", "work")
-		r.Status = subscription.StatusDisabled
-		if _, err := db.UpdateSubscription(ctx, r); err != nil {
-			t.Fatal(err)
-		}
-		out = h.run(false, func(b *bytes.Buffer) error { return h.a.subscriptionCheck(ctx, b) })
-		mustContain(t, out, "huginn https://huginn.example")
+	h := newHarness(t, storetest.DSN(t))
+	ctx := t.Context()
+	db := h.a.db
+	if _, err := db.PutConnector(ctx, "company", connector.KindGoogle, "work@example.com", nil, oauth.Grant{RefreshToken: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	storetest.Subscription(t, db, "company", "work", "work@example.com", "L", "gmail-work")
+	if _, err := db.RemoveConnector(ctx, "google:work@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	out := h.run(true, func(b *bytes.Buffer) error { return h.a.subscriptionCheck(ctx, b) })
+	mustContain(t, out, "ok", "personal:billing", "shadow (no sink for this identity and trigger)",
+		"paused", "company:work", "google:work@example.com is removed")
+	if err := db.PutSink(ctx, "personal", "gmail-billing", "huginn", "https://huginn.example", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := db.SubscriptionBySlug(ctx, "company", "work")
+	r.Status = subscription.StatusDisabled
+	if _, err := db.UpdateSubscription(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	out = h.run(false, func(b *bytes.Buffer) error { return h.a.subscriptionCheck(ctx, b) })
+	mustContain(t, out, "huginn https://huginn.example")
 
-		dry := func() string {
-			return h.run(false, func(b *bytes.Buffer) error { return h.a.poll(ctx, []string{"--once", "--dry-run"}, b) })
-		}
-		mustContain(t, dry(), "no cursor yet", "no cursor moved")
-		if cur, _ := db.Cursor(ctx, h.sub.ID); cur != nil {
-			t.Fatalf("dry run stored a cursor: %+v", cur)
-		}
-		h.run(true, func(b *bytes.Buffer) error { return h.a.poll(ctx, []string{"--once"}, b) })
+	dry := func() string {
+		return h.run(false, func(b *bytes.Buffer) error { return h.a.poll(ctx, []string{"--once", "--dry-run"}, b) })
+	}
+	mustContain(t, dry(), "no cursor yet", "no cursor moved")
+	if cur, _ := db.Cursor(ctx, h.sub.ID); cur != nil {
+		t.Fatalf("dry run stored a cursor: %+v", cur)
+	}
+	h.run(true, func(b *bytes.Buffer) error { return h.a.poll(ctx, []string{"--once"}, b) })
 
-		_, d := h.a.pipeline()
-		if _, err := d.Tick(ctx, h.sub); err != nil {
-			t.Fatal(err)
-		}
-		before, _ := db.Cursor(ctx, h.sub.ID)
-		h.gmail.Add("thread-a", []string{"Label_billing"}, time.Time{})
-		mustContain(t, dry(), "1 event(s) would be recorded", "pending gmail-billing object=thread-a")
-		if after, _ := db.Cursor(ctx, h.sub.ID); after.Position != before.Position {
-			t.Fatalf("dry run moved the cursor %s -> %s", before.Position, after.Position)
-		}
-		if got, _ := db.Events(ctx, h.sub.ID); len(got) != 0 {
-			t.Fatalf("dry run recorded %+v", got)
-		}
-		if ns, _ := db.Notices(ctx); len(ns) != 0 {
-			t.Fatalf("dry run left notices %+v", ns)
-		}
-	})
+	_, d := h.a.pipeline()
+	if _, err := d.Tick(ctx, h.sub); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := db.Cursor(ctx, h.sub.ID)
+	h.gmail.Add("thread-a", []string{"Label_billing"}, time.Time{})
+	mustContain(t, dry(), "1 event(s) would be recorded", "pending gmail-billing object=thread-a")
+	if after, _ := db.Cursor(ctx, h.sub.ID); after.Position != before.Position {
+		t.Fatalf("dry run moved the cursor %s -> %s", before.Position, after.Position)
+	}
+	if got, _ := db.Events(ctx, h.sub.ID); len(got) != 0 {
+		t.Fatalf("dry run recorded %+v", got)
+	}
+	if ns, _ := db.Notices(ctx); len(ns) != 0 {
+		t.Fatalf("dry run left notices %+v", ns)
+	}
 }
 
 // The read-only views show what one real tick recorded, filtered as asked.
 func TestStatusEventsAndNotices(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		ctx := t.Context()
-		_, d := h.a.pipeline()
-		if _, err := d.Tick(ctx, h.sub); err != nil {
-			t.Fatal(err)
-		}
-		h.gmail.Add("thread-a", []string{"Label_billing"}, time.Time{})
-		if out, err := d.Tick(ctx, h.sub); err != nil || out.Events != 1 {
-			t.Fatalf("tick = %+v, %v", out, err)
-		}
-		if err := h.a.db.Notice(ctx, store.Notice{Kind: store.NoticeCursorExpired, SubscriptionID: h.sub.ID,
-			Detail: "history 1 expired;\nresyncing"}); err != nil {
-			t.Fatal(err)
-		}
-		out := h.run(false, func(b *bytes.Buffer) error { return h.a.status(ctx, b) })
-		mustContain(t, out, "personal:billing", "active", "google:me@example.com", `{"label":"Label_billing"}`,
-			"No sinks", "1 active")
-		out = h.run(false, func(b *bytes.Buffer) error {
-			return h.a.events(ctx, []string{"--identity", "personal", "--subscription", "billing", "--status", "shadow", "--limit", "5"}, b)
-		})
-		mustContain(t, out, "personal:billing", "shadow", "gmail-billing", "thread-a")
-		for _, args := range [][]string{{"--identity", "company"}, {"--status", "delivered"}, {"--subscription", "other"}} {
-			out = h.run(false, func(b *bytes.Buffer) error { return h.a.events(ctx, args, b) })
-			if strings.Contains(out, "thread-a") {
-				t.Fatalf("%v ignored:\n%s", args, out)
-			}
-		}
-		h.run(true, func(b *bytes.Buffer) error { return h.a.events(ctx, []string{"--limit", "0"}, b) })
-		out = h.run(false, func(b *bytes.Buffer) error {
-			return h.a.notices(ctx, []string{"--identity", "personal", "--limit", "1"}, b)
-		})
-		mustContain(t, out, "cursor_expired", "billing", "history 1 expired; resyncing")
-		out = h.run(false, func(b *bytes.Buffer) error { return h.a.notices(ctx, []string{"--identity", "company"}, b) })
-		if strings.Contains(out, "cursor_expired") {
-			t.Fatalf("identity filter ignored:\n%s", out)
-		}
+	h := newHarness(t, storetest.DSN(t))
+	ctx := t.Context()
+	_, d := h.a.pipeline()
+	if _, err := d.Tick(ctx, h.sub); err != nil {
+		t.Fatal(err)
+	}
+	h.gmail.Add("thread-a", []string{"Label_billing"}, time.Time{})
+	if out, err := d.Tick(ctx, h.sub); err != nil || out.Events != 1 {
+		t.Fatalf("tick = %+v, %v", out, err)
+	}
+	if err := h.a.db.Notice(ctx, store.Notice{Kind: store.NoticeCursorExpired, SubscriptionID: h.sub.ID,
+		Detail: "history 1 expired;\nresyncing"}); err != nil {
+		t.Fatal(err)
+	}
+	out := h.run(false, func(b *bytes.Buffer) error { return h.a.status(ctx, b) })
+	mustContain(t, out, "personal:billing", "active", "google:me@example.com", `{"label":"Label_billing"}`,
+		"No sinks", "1 active")
+	out = h.run(false, func(b *bytes.Buffer) error {
+		return h.a.events(ctx, []string{"--identity", "personal", "--subscription", "billing", "--status", "shadow", "--limit", "5"}, b)
 	})
+	mustContain(t, out, "personal:billing", "shadow", "gmail-billing", "thread-a")
+	for _, args := range [][]string{{"--identity", "company"}, {"--status", "delivered"}, {"--subscription", "other"}} {
+		out = h.run(false, func(b *bytes.Buffer) error { return h.a.events(ctx, args, b) })
+		if strings.Contains(out, "thread-a") {
+			t.Fatalf("%v ignored:\n%s", args, out)
+		}
+	}
+	h.run(true, func(b *bytes.Buffer) error { return h.a.events(ctx, []string{"--limit", "0"}, b) })
+	out = h.run(false, func(b *bytes.Buffer) error {
+		return h.a.notices(ctx, []string{"--identity", "personal", "--limit", "1"}, b)
+	})
+	mustContain(t, out, "cursor_expired", "billing", "history 1 expired; resyncing")
+	out = h.run(false, func(b *bytes.Buffer) error { return h.a.notices(ctx, []string{"--identity", "company"}, b) })
+	if strings.Contains(out, "cursor_expired") {
+		t.Fatalf("identity filter ignored:\n%s", out)
+	}
 }
 
 func TestGmailLabelsListsTheAccountsLabels(t *testing.T) {
-	h := newHarness(t, filepath.Join(t.TempDir(), "gna.db"))
+	h := newHarness(t, storetest.DSN(t))
 	h.gmail.Labels["Label_billing"] = "Billing"
 	out := h.run(false, func(b *bytes.Buffer) error {
 		return h.a.gmailLabels(t.Context(), []string{"--account", "ME@example.com"}, b)
@@ -181,28 +176,26 @@ func TestGmailLabelsListsTheAccountsLabels(t *testing.T) {
 }
 
 func TestRetryOnlyOwnFailedEvent(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		ctx := t.Context()
-		for _, status := range []string{"shadow", "pending", "failed"} {
-			ev, err := h.a.db.Record(ctx, h.sub, []store.Change{{Object: status, Item: status}}, "1000", time.Now(), status)
-			if err != nil {
-				t.Fatal(err)
-			}
-			args := []string{"--identity", "company", "--id", strconv.FormatInt(ev[0].ID, 10)}
-			retry := func(b *bytes.Buffer) error { return h.a.retryEvent(ctx, args, b) }
-			h.run(true, retry)
-			args[1] = "personal"
-			h.run(status != "failed", retry)
-			h.run(true, retry)
-		}
-		_, d := h.a.pipeline()
-		if _, err := d.Tick(ctx, h.sub); err != nil {
+	h := newHarness(t, storetest.DSN(t))
+	ctx := t.Context()
+	for _, status := range []string{"shadow", "pending", "failed"} {
+		ev, err := h.a.db.Record(ctx, h.sub, []store.Change{{Object: status, Item: status}}, "1000", time.Now(), status)
+		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := h.a.db.Events(ctx, h.sub.ID)
-		if err != nil || len(got) != 3 || got[0].Status != "shadow" || got[2].Status != "pending" || got[2].Attempts != 0 {
-			t.Fatalf("events %+v, %v", got, err)
-		}
-	})
+		args := []string{"--identity", "company", "--id", strconv.FormatInt(ev[0].ID, 10)}
+		retry := func(b *bytes.Buffer) error { return h.a.retryEvent(ctx, args, b) }
+		h.run(true, retry)
+		args[1] = "personal"
+		h.run(status != "failed", retry)
+		h.run(true, retry)
+	}
+	_, d := h.a.pipeline()
+	if _, err := d.Tick(ctx, h.sub); err != nil {
+		t.Fatal(err)
+	}
+	got, err := h.a.db.Events(ctx, h.sub.ID)
+	if err != nil || len(got) != 3 || got[0].Status != "shadow" || got[2].Status != "pending" || got[2].Attempts != 0 {
+		t.Fatalf("events %+v, %v", got, err)
+	}
 }

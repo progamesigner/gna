@@ -1,7 +1,4 @@
-// Package store keeps Gná's state in SQLite or PostgreSQL: subscriptions, connectors,
-// per-subscription cursors, reported items, the event outbox, notices, and encrypted
-// credentials. Only Gná writes here. Queries use the SQL both databases accept,
-// written with `?`; the schema is the same in both (migrations/postgres, migrations/sqlite).
+// Package store keeps Gná's state in PostgreSQL. Only Gná writes here.
 package store
 
 import (
@@ -12,15 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
-	"strconv"
-	"strings"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/progamesigner/gna/internal/secret"
 	"github.com/progamesigner/gna/internal/subscription"
-	_ "modernc.org/sqlite"
 )
 
 var (
@@ -33,40 +26,21 @@ var (
 )
 
 type Store struct {
-	db       *sql.DB
-	postgres bool
-	box      *secret.Box
-	log      *slog.Logger
+	db  *sql.DB
+	box *secret.Box
+	log *slog.Logger
 	// OutageAfter is how long a subscription may go without a successful poll before that
 	// is an outage; 0 means DefaultOutageAfter.
 	OutageAfter time.Duration
 }
 
-// Open connects to dsn and brings its schema up to date. A dsn starting with postgres:// or
-// postgresql:// is PostgreSQL; anything else is a SQLite path, optionally `sqlite:path`.
+// Open connects to PostgreSQL and brings its schema up to date.
 func Open(ctx context.Context, dsn string, box *secret.Box, log *slog.Logger) (*Store, error) {
-	s := &Store{box: box, log: log}
-	var err error
-	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		s.postgres = true
-		s.db, err = sql.Open("pgx", dsn)
-	} else {
-		q := url.Values{}
-		// busy_timeout first: switching to WAL needs a lock another process may hold.
-		q.Add("_pragma", "busy_timeout(5000)")
-		q.Add("_pragma", "journal_mode(WAL)")
-		q.Add("_pragma", "foreign_keys(1)")
-		// Take the write lock at BEGIN, so a transaction never fails upgrading from read to write.
-		q.Add("_txlock", "immediate")
-		s.db, err = sql.Open("sqlite", "file:"+strings.TrimPrefix(dsn, "sqlite:")+"?"+q.Encode())
-	}
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
 	}
-	if !s.postgres {
-		// One connection serializes writers, which SQLite needs anyway.
-		s.db.SetMaxOpenConns(1)
-	}
+	s := &Store{db: db, box: box, log: log}
 	if err := s.migrate(ctx); err != nil {
 		_ = s.db.Close()
 		return nil, err
@@ -76,94 +50,33 @@ func Open(ctx context.Context, dsn string, box *secret.Box, log *slog.Logger) (*
 
 func (s *Store) Close() error { return s.db.Close() }
 
-// q rewrites `?` placeholders as $1, $2, … for PostgreSQL. No query has `?` in a literal.
-func (s *Store) q(query string) string {
-	if !s.postgres {
-		return query
-	}
-	var b strings.Builder
-	n := 0
-	for _, r := range query {
-		if r == '?' {
-			n++
-			b.WriteString("$" + strconv.Itoa(n))
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
 type querier interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-func (s *Store) exec(ctx context.Context, db querier, query string, args ...any) (int64, error) {
-	res, err := db.ExecContext(ctx, s.q(query), args...)
+func exec(ctx context.Context, db querier, query string, args ...any) (int64, error) {
+	res, err := db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
 }
 
-// sqliteTime is how SQLite columns hold a timestamptz: UTC text that sorts by time.
-const sqliteTime = "2006-01-02T15:04:05.000Z"
-
-// ts converts a time for a timestamptz column.
-func (s *Store) ts(t time.Time) any {
-	if s.postgres {
-		return t.UTC()
-	}
-	return t.UTC().Format(sqliteTime)
-}
-
-// nullTS is ts, with NULL for the zero time.
-func (s *Store) nullTS(t time.Time) any {
+func nullTS(t time.Time) any {
 	if t.IsZero() {
 		return nil
 	}
-	return s.ts(t)
+	return t
 }
 
-// stamp scans a timestamptz column from either database; a NULL leaves it zero.
-type stamp struct{ time.Time }
-
-func (t *stamp) Scan(v any) error {
-	switch v := v.(type) {
-	case nil:
-		t.Time = time.Time{}
-	case time.Time:
-		t.Time = v
-	case string:
-		return t.parse(v)
-	case []byte:
-		return t.parse(string(v))
-	default:
-		return fmt.Errorf("store: cannot scan %T as a time", v)
-	}
-	return nil
-}
-
-func (t *stamp) parse(v string) error {
-	parsed, err := time.Parse(time.RFC3339Nano, v)
-	t.Time = parsed
-	return err
-}
-
-// jsonText scans a jsonb column from either database.
+// jsonText compacts the spaces PostgreSQL adds to jsonb.
 type jsonText []byte
 
-// It is compacted, because PostgreSQL returns jsonb with spaces and SQLite as written.
 func (j *jsonText) Scan(v any) error {
-	var raw []byte
-	switch v := v.(type) {
-	case string:
-		raw = []byte(v)
-	case []byte:
-		raw = v
-	default:
+	raw, ok := v.([]byte)
+	if !ok {
 		return fmt.Errorf("store: cannot scan %T as JSON", v)
 	}
 	var b bytes.Buffer
@@ -195,14 +108,12 @@ func (s *Store) Cursor(ctx context.Context, subscriptionID int64) (*Cursor, erro
 
 func (s *Store) cursor(ctx context.Context, db querier, subscriptionID int64) (*Cursor, error) {
 	c := Cursor{SubscriptionID: subscriptionID}
-	var synced stamp
 	err := db.QueryRowContext(ctx,
-		s.q(`SELECT spec_hash, position, synced_at FROM subscription_cursor WHERE subscription_id = ?`), subscriptionID,
-	).Scan(&c.SpecHash, &c.Position, &synced)
+		`SELECT spec_hash, position, synced_at FROM subscription_cursor WHERE subscription_id = $1`, subscriptionID,
+	).Scan(&c.SpecHash, &c.Position, &c.SyncedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	c.SyncedAt = synced.Time
 	return &c, err
 }
 
@@ -210,20 +121,20 @@ func (s *Store) cursor(ctx context.Context, db querier, subscriptionID int64) (*
 // so a worker that has not been reloaded yet cannot bring a cleared cursor back. It also
 // ends the outage this sync ends; losses are what kept the old cursor from catching up.
 func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subscription, position string, at time.Time, losses []Loss, items int) error {
-	if err := s.lockSubscription(ctx, tx, sub.ID); err != nil {
+	if err := lockSubscription(ctx, tx, sub.ID); err != nil {
 		return err
 	}
 	prev, err := s.cursor(ctx, tx, sub.ID)
 	if err != nil {
 		return err
 	}
-	n, err := s.exec(ctx, tx, `
+	n, err := exec(ctx, tx, `
 		INSERT INTO subscription_cursor (subscription_id, spec_hash, position, synced_at, created_at, updated_at)
-		SELECT id, ?, ?, ?, ?, ? FROM subscription WHERE id = ? AND version = ? AND status = 'active'
+		SELECT id, $1, $2, $3, $3, $3 FROM subscription WHERE id = $4 AND version = $5 AND status = 'active'
 		ON CONFLICT (subscription_id) DO UPDATE SET
 			spec_hash = excluded.spec_hash, position = excluded.position,
 			synced_at = excluded.synced_at, updated_at = excluded.updated_at`,
-		sub.SpecHash, position, s.ts(at), s.ts(at), s.ts(at), sub.ID, sub.Version)
+		sub.SpecHash, position, at, sub.ID, sub.Version)
 	if err == nil && n == 0 {
 		err = ErrConflict
 	}
@@ -248,7 +159,7 @@ func (s *Store) PutCursor(ctx context.Context, sub subscription.Subscription, po
 func (s *Store) reported(ctx context.Context, db querier, subscriptionID int64, itemID string) (bool, error) {
 	var n int
 	err := db.QueryRowContext(ctx,
-		s.q(`SELECT count(*) FROM reported_item WHERE subscription_id = ? AND item_id = ?`), subscriptionID, itemID,
+		`SELECT count(*) FROM reported_item WHERE subscription_id = $1 AND item_id = $2`, subscriptionID, itemID,
 	).Scan(&n)
 	return n > 0, err
 }
@@ -357,27 +268,27 @@ func (s *Store) record(ctx context.Context, sub subscription.Subscription, chang
 		ids := e.ItemIDs
 		items += len(ids)
 		raw, _ := json.Marshal(ids)
-		if err := tx.QueryRowContext(ctx, s.q(`
+		if err := tx.QueryRowContext(ctx, `
 			INSERT INTO event (subscription_id, trigger_name, account, object_id, item_ids, position,
 				idempotency_key, status, sender, subject, auto_reply, received_at, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`),
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13) RETURNING id`,
 			e.SubscriptionID, e.Trigger, e.Account, e.ObjectID, string(raw), e.Position,
-			e.IdempotencyKey, e.Status, e.Sender, e.Subject, e.AutoReply, s.nullTS(e.ReceivedAt), s.ts(at), s.ts(at),
+			e.IdempotencyKey, e.Status, e.Sender, e.Subject, e.AutoReply, nullTS(e.ReceivedAt), at,
 		).Scan(&e.ID); err != nil {
 			return nil, err
 		}
 		for _, id := range ids {
-			if _, err := s.exec(ctx, tx,
-				`INSERT INTO reported_item (subscription_id, event_id, item_id, created_at) VALUES (?, ?, ?, ?)`,
-				sub.ID, e.ID, id, s.ts(at)); err != nil {
+			if _, err := exec(ctx, tx,
+				`INSERT INTO reported_item (subscription_id, event_id, item_id, created_at) VALUES ($1, $2, $3, $4)`,
+				sub.ID, e.ID, id, at); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if fallback && items > 0 {
-		if _, err := s.exec(ctx, tx,
-			`INSERT INTO reconcile_catchup (subscription_id, items, recorded_at, created_at) VALUES (?, ?, ?, ?)`,
-			sub.ID, items, s.ts(at), s.ts(at)); err != nil {
+		if _, err := exec(ctx, tx,
+			`INSERT INTO reconcile_catchup (subscription_id, items, recorded_at, created_at) VALUES ($1, $2, $3, $3)`,
+			sub.ID, items, at); err != nil {
 			return nil, err
 		}
 	}
@@ -452,11 +363,11 @@ func idempotencyKey(sub subscription.Subscription, object, newest string) string
 }
 
 func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT e.id, e.subscription_id, s.identity, s.slug, s.source, e.account, e.trigger_name, e.object_id,
 			e.item_ids, e.position, e.idempotency_key, e.status, e.attempts, e.last_error, e.created_at,
 			e.sender, e.subject, e.auto_reply, e.received_at, e.permanent_failures, e.next_attempt_at
-		FROM event e JOIN subscription s ON s.id = e.subscription_id WHERE `+where), args...)
+		FROM event e JOIN subscription s ON s.id = e.subscription_id WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -464,10 +375,10 @@ func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event,
 	var out []Event
 	for rows.Next() {
 		var e Event
-		var items jsonText
-		var created, received, next stamp
+		var items []byte
+		var received, next sql.NullTime
 		if err := rows.Scan(&e.ID, &e.SubscriptionID, &e.Identity, &e.Subscription, &e.Source, &e.Account, &e.Trigger,
-			&e.ObjectID, &items, &e.Position, &e.IdempotencyKey, &e.Status, &e.Attempts, &e.LastError, &created,
+			&e.ObjectID, &items, &e.Position, &e.IdempotencyKey, &e.Status, &e.Attempts, &e.LastError, &e.CreatedAt,
 			&e.Sender, &e.Subject, &e.AutoReply, &received, &e.PermanentFailures, &next); err != nil {
 			return nil, err
 		}
@@ -475,14 +386,14 @@ func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event,
 			return nil, err
 		}
 		e.NextAttemptAt = next.Time
-		e.CreatedAt, e.ReceivedAt = created.Time, received.Time
+		e.ReceivedAt = received.Time
 		out = append(out, e)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) Events(ctx context.Context, subscriptionID int64) ([]Event, error) {
-	return s.events(ctx, `e.subscription_id = ? ORDER BY e.id`, subscriptionID)
+	return s.events(ctx, `e.subscription_id = $1 ORDER BY e.id`, subscriptionID)
 }
 
 // EventFilter narrows RecentEvents; empty fields match everything.
@@ -492,9 +403,9 @@ type EventFilter struct {
 
 // RecentEvents returns up to limit events matching f, newest first.
 func (s *Store) RecentEvents(ctx context.Context, f EventFilter, limit int) ([]Event, error) {
-	return s.events(ctx, `(CAST(? AS TEXT) = '' OR s.identity = ?) AND (CAST(? AS TEXT) = '' OR s.slug = ?)
-		AND (CAST(? AS TEXT) = '' OR e.status = ?) ORDER BY e.id DESC LIMIT ?`,
-		f.Identity, f.Identity, f.Slug, f.Slug, f.Status, f.Status, limit)
+	return s.events(ctx, `($1 = '' OR s.identity = $1) AND ($2 = '' OR s.slug = $2)
+		AND ($3 = '' OR e.status = $3) ORDER BY e.id DESC LIMIT $4`,
+		f.Identity, f.Slug, f.Status, limit)
 }
 
 // EventCounts maps each subscription id to its number of events in each status.
@@ -521,22 +432,22 @@ func (s *Store) EventCounts(ctx context.Context) (map[int64]map[string]int, erro
 }
 
 func (s *Store) PendingEvents(ctx context.Context, subscriptionID int64, now time.Time) ([]Event, error) {
-	return s.events(ctx, `e.subscription_id = ? AND e.status = ?
-		AND (e.next_attempt_at IS NULL OR e.next_attempt_at <= ?) ORDER BY e.id`, subscriptionID, StatusPending, s.ts(now))
+	return s.events(ctx, `e.subscription_id = $1 AND e.status = $2
+		AND (e.next_attempt_at IS NULL OR e.next_attempt_at <= $3) ORDER BY e.id`, subscriptionID, StatusPending, now)
 }
 
 // Pending says whether an event still waits to be sent; archiving can cancel it meanwhile.
 func (s *Store) Pending(ctx context.Context, e Event) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM event WHERE id = ? AND status = ? AND attempts = ?`), e.ID, StatusPending, e.Attempts).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM event WHERE id = $1 AND status = $2 AND attempts = $3`, e.ID, StatusPending, e.Attempts).Scan(&n)
 	return n > 0, err
 }
 
 // MarkDelivered also counts for an event that was cancelled while it was being sent.
 func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
-	now := s.ts(time.Now())
-	_, err := s.exec(ctx, s.db, `UPDATE event SET status = ?, attempts = attempts + 1, last_error = '',
-		next_attempt_at = NULL, delivered_at = ?, updated_at = ? WHERE id = ? AND status <> ?`, StatusDelivered, now, now, id, StatusDelivered)
+	now := time.Now()
+	_, err := exec(ctx, s.db, `UPDATE event SET status = $1, attempts = attempts + 1, last_error = '',
+		next_attempt_at = NULL, delivered_at = $2, updated_at = $2 WHERE id = $3 AND status <> $1`, StatusDelivered, now, id)
 	return err
 }
 
@@ -561,9 +472,9 @@ func (s *Store) MarkFailed(ctx context.Context, e Event, cause error, permanent 
 		return err
 	}
 	defer tx.Rollback()
-	n, err := s.exec(ctx, tx, `UPDATE event SET status = ?, attempts = attempts + 1, last_error = ?,
-		permanent_failures = ?, next_attempt_at = ?, updated_at = ?
-		WHERE id = ? AND status = ? AND attempts = ?`, status, msg, e.PermanentFailures, s.nullTS(next), s.ts(now), e.ID, StatusPending, e.Attempts)
+	n, err := exec(ctx, tx, `UPDATE event SET status = $1, attempts = attempts + 1, last_error = $2,
+		permanent_failures = $3, next_attempt_at = $4, updated_at = $5
+		WHERE id = $6 AND status = $7 AND attempts = $8`, status, msg, e.PermanentFailures, nullTS(next), now, e.ID, StatusPending, e.Attempts)
 	if err != nil || n == 0 {
 		return err
 	}
@@ -590,11 +501,8 @@ func (s *Store) RetryEvent(ctx context.Context, identity string, id int64) error
 	defer tx.Rollback()
 	var subID int64
 	query := `SELECT s.id FROM subscription s JOIN event e ON e.subscription_id = s.id
-		WHERE s.identity = ? AND s.status <> 'archived' AND e.id = ? AND e.status = 'failed'`
-	if s.postgres {
-		query += " FOR NO KEY UPDATE OF s"
-	}
-	err = tx.QueryRowContext(ctx, s.q(query), identity, id).Scan(&subID)
+		WHERE s.identity = $1 AND s.status <> 'archived' AND e.id = $2 AND e.status = 'failed' FOR NO KEY UPDATE OF s`
+	err = tx.QueryRowContext(ctx, query, identity, id).Scan(&subID)
 	missing := errors.New("choose a failed event of this identity on a non-archived subscription")
 	if err == sql.ErrNoRows {
 		return missing
@@ -602,9 +510,9 @@ func (s *Store) RetryEvent(ctx context.Context, identity string, id int64) error
 	if err != nil {
 		return err
 	}
-	n, err := s.exec(ctx, tx, `UPDATE event SET status = 'pending', permanent_failures = 0,
-		next_attempt_at = NULL, last_error = '', updated_at = ?
-		WHERE id = ? AND subscription_id = ? AND status = 'failed'`, s.ts(time.Now()), id, subID)
+	n, err := exec(ctx, tx, `UPDATE event SET status = 'pending', permanent_failures = 0,
+		next_attempt_at = NULL, last_error = '', updated_at = $1
+		WHERE id = $2 AND subscription_id = $3 AND status = 'failed'`, time.Now(), id, subID)
 	if err != nil {
 		return err
 	}
@@ -661,8 +569,8 @@ func (s *Store) insertNotice(ctx context.Context, db querier, n Notice, at time.
 	if at.IsZero() {
 		at = time.Now()
 	}
-	_, err := s.exec(ctx, db, `INSERT INTO notice (kind, subscription_id, connector_id, detail, created_at) VALUES (?, ?, ?, ?, ?)`,
-		n.Kind, nullID(n.SubscriptionID), nullID(n.ConnectorID), detail, s.ts(at))
+	_, err := exec(ctx, db, `INSERT INTO notice (kind, subscription_id, connector_id, detail, created_at) VALUES ($1, $2, $3, $4, $5)`,
+		n.Kind, nullID(n.SubscriptionID), nullID(n.ConnectorID), detail, at)
 	return err
 }
 
@@ -676,18 +584,18 @@ func (s *Store) Notices(ctx context.Context) ([]Notice, error) {
 
 // RecentNotices returns up to limit notices, newest first; an empty identity matches all.
 func (s *Store) RecentNotices(ctx context.Context, identity string, limit int) ([]Notice, error) {
-	return s.notices(ctx, `WHERE CAST(? AS TEXT) = '' OR COALESCE(s.identity, c.identity) = ? ORDER BY n.id DESC LIMIT ?`,
-		identity, identity, limit)
+	return s.notices(ctx, `WHERE $1 = '' OR COALESCE(s.identity, c.identity) = $1 ORDER BY n.id DESC LIMIT $2`,
+		identity, limit)
 }
 
 func (s *Store) notices(ctx context.Context, tail string, args ...any) ([]Notice, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT n.kind, COALESCE(n.subscription_id, 0), COALESCE(n.connector_id, 0), n.detail, n.created_at,
 			COALESCE(s.identity, c.identity), COALESCE(s.slug, c.kind || ':' || c.account)
 		FROM notice n
 		LEFT JOIN subscription s ON s.id = n.subscription_id
 		LEFT JOIN connector c ON c.id = n.connector_id
-		`+tail), args...)
+		`+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -695,11 +603,9 @@ func (s *Store) notices(ctx context.Context, tail string, args ...any) ([]Notice
 	var out []Notice
 	for rows.Next() {
 		var n Notice
-		var at stamp
-		if err := rows.Scan(&n.Kind, &n.SubscriptionID, &n.ConnectorID, &n.Detail, &at, &n.Identity, &n.Subject); err != nil {
+		if err := rows.Scan(&n.Kind, &n.SubscriptionID, &n.ConnectorID, &n.Detail, &n.At, &n.Identity, &n.Subject); err != nil {
 			return nil, err
 		}
-		n.At = at.Time
 		out = append(out, n)
 	}
 	return out, rows.Err()

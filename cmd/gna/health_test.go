@@ -83,187 +83,175 @@ func (h *harness) health(args ...string) string {
 }
 
 func TestRevokedAccessIsOneOutageAcrossARestart(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		s := h.serve()
-		s.reload()
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
-		}
-		granted := h.gmail.RefreshToken
-		h.gmail.RefreshToken = "another"
-		h.a.google.Tokens("me@example.com").Invalidate()
-		if err := s.tick(); err == nil {
-			t.Fatal("a revoked account was read")
-		}
-		s.reload() // pauses the subscription
-		if got := h.outages(); len(got) != 0 {
-			t.Fatalf("too early: %+v", got)
-		}
-		h.lastSync(11 * time.Minute)
-		s.reload()
-		s.reload()
-		first := h.outage(true, store.CauseAccessRevoked)
+	h := newHarness(t, storetest.DSN(t))
+	s := h.serve()
+	s.reload()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	granted := h.gmail.RefreshToken
+	h.gmail.RefreshToken = "another"
+	h.a.google.Tokens("me@example.com").Invalidate()
+	if err := s.tick(); err == nil {
+		t.Fatal("a revoked account was read")
+	}
+	s.reload() // pauses the subscription
+	if got := h.outages(); len(got) != 0 {
+		t.Fatalf("too early: %+v", got)
+	}
+	h.lastSync(11 * time.Minute)
+	s.reload()
+	s.reload()
+	first := h.outage(true, store.CauseAccessRevoked)
 
-		s.m.StopAll()
-		s = h.serve()
-		s.reload()
-		s.reload()
-		if again := h.outage(true, store.CauseAccessRevoked); !again.StartedAt.Equal(first.StartedAt) {
-			t.Fatalf("outage moved: %+v, %+v", first, again)
-		}
-		if out := h.health(); !strings.Contains(out, "failing") || !strings.Contains(out, "access_revoked") || !strings.Contains(out, "open") {
-			t.Fatalf("health = %s", out)
-		}
+	s.m.StopAll()
+	s = h.serve()
+	s.reload()
+	s.reload()
+	if again := h.outage(true, store.CauseAccessRevoked); !again.StartedAt.Equal(first.StartedAt) {
+		t.Fatalf("outage moved: %+v, %+v", first, again)
+	}
+	if out := h.health(); !strings.Contains(out, "failing") || !strings.Contains(out, "access_revoked") || !strings.Contains(out, "open") {
+		t.Fatalf("health = %s", out)
+	}
 
-		h.gmail.RefreshToken = granted
-		if _, err := h.a.db.PutConnector(t.Context(), "personal", connector.KindGoogle, "me@example.com",
-			[]string{gmail.ScopeMetadata}, oauth.Grant{RefreshToken: granted}); err != nil {
-			t.Fatal(err)
-		}
-		s.reload()
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
-		}
-		s.reload()
-		h.outage(false, store.CauseAccessRevoked)
-	})
+	h.gmail.RefreshToken = granted
+	if _, err := h.a.db.PutConnector(t.Context(), "personal", connector.KindGoogle, "me@example.com",
+		[]string{gmail.ScopeMetadata}, oauth.Grant{RefreshToken: granted}); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	h.outage(false, store.CauseAccessRevoked)
 }
 
 func TestAnExpiredCursorIsOneClosedOutage(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		s := h.serve()
-		s.reload()
+	h := newHarness(t, storetest.DSN(t))
+	s := h.serve()
+	s.reload()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	h.gmail.ExpireHistory()
+	h.gmail.Add("t", []string{"INBOX"}, time.Time{}) // moves the mailbox past the expired part
+	for range 3 {
 		if err := s.tick(); err != nil {
 			t.Fatal(err)
 		}
-		h.gmail.ExpireHistory()
-		h.gmail.Add("t", []string{"INBOX"}, time.Time{}) // moves the mailbox past the expired part
-		for range 3 {
-			if err := s.tick(); err != nil {
-				t.Fatal(err)
-			}
-			s.reload()
-		}
-		h.outage(false, store.CauseCursorExpired)
-		if out := h.health(); !strings.Contains(out, "new mail late, labels on older mail may be missing, recovered items: 0, missed: unknown") {
-			t.Fatalf("health = %s", out)
-		}
-	})
+		s.reload()
+	}
+	h.outage(false, store.CauseCursorExpired)
+	if out := h.health(); !strings.Contains(out, "new mail late, labels on older mail may be missing, recovered items: 0, missed: unknown") {
+		t.Fatalf("health = %s", out)
+	}
 }
 
 func TestAFailingResyncIsAnExpiredCursor(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		s := h.serve()
-		s.reload()
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
+	h := newHarness(t, storetest.DSN(t))
+	s := h.serve()
+	s.reload()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	h.gmail.ExpireHistory()
+	id := h.gmail.Add("t", []string{"Label_billing"}, time.Time{})
+	h.gmail.FailMessage(id, 400)
+	if err := s.tick(); err == nil {
+		t.Fatal("resync did not fail")
+	}
+	h.lastSync(11 * time.Minute)
+	s.reload()
+	if h.outage(true, store.CauseCursorExpired).RecoveredItems != nil {
+		t.Fatal("failed scan recorded a count")
+	}
+	h.gmail.Add("t", []string{"Label_billing"}, time.Time{})
+	// Drain any in-flight retry from before the second message arrived.
+	if err := s.tick(); err == nil {
+		t.Fatal("resync did not fail")
+	}
+	h.gmail.FailMessage(id, 0)
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if out := h.health("--identity", "personal"); !strings.Contains(out, "recovered items: 2, missed: unknown") {
+			t.Fatalf("health = %s", out)
 		}
-		h.gmail.ExpireHistory()
-		id := h.gmail.Add("t", []string{"Label_billing"}, time.Time{})
-		h.gmail.FailMessage(id, 400)
-		if err := s.tick(); err == nil {
-			t.Fatal("resync did not fail")
-		}
-		h.lastSync(11 * time.Minute)
-		s.reload()
-		if h.outage(true, store.CauseCursorExpired).RecoveredItems != nil {
-			t.Fatal("failed scan recorded a count")
-		}
-		h.gmail.Add("t", []string{"Label_billing"}, time.Time{})
-		// Drain any in-flight retry from before the second message arrived.
-		if err := s.tick(); err == nil {
-			t.Fatal("resync did not fail")
-		}
-		h.gmail.FailMessage(id, 0)
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
-		}
-		for range 2 {
-			if out := h.health("--identity", "personal"); !strings.Contains(out, "recovered items: 2, missed: unknown") {
-				t.Fatalf("health = %s", out)
-			}
-		}
-		if out := h.health("--identity", "other"); strings.Contains(out, "recovered items") {
-			t.Fatalf("other identity = %s", out)
-		}
-		h.outage(false, store.CauseCursorExpired)
-	})
+	}
+	if out := h.health("--identity", "other"); strings.Contains(out, "recovered items") {
+		t.Fatalf("other identity = %s", out)
+	}
+	h.outage(false, store.CauseCursorExpired)
 }
 
 func TestRepeatedReadFailuresAreOneOutage(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		s := h.serve()
+	h := newHarness(t, storetest.DSN(t))
+	s := h.serve()
+	s.reload()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	h.gmail.FailNext(10000, 400, nil)
+	for range 3 {
+		if err := s.tick(); err == nil {
+			t.Fatal("read did not fail")
+		}
 		s.reload()
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
-		}
-		h.gmail.FailNext(10000, 400, nil)
-		for range 3 {
-			if err := s.tick(); err == nil {
-				t.Fatal("read did not fail")
-			}
-			s.reload()
-		}
-		if got := h.outages(); len(got) != 0 {
-			t.Fatalf("too early: %+v", got)
-		}
-		h.lastSync(11 * time.Minute)
-		s.reload()
-		_ = s.tick()
-		s.reload()
-		if o := h.outage(true, store.CauseReadFailed); !strings.Contains(o.Detail, "HTTP 400") {
-			t.Fatalf("outage = %+v", o)
-		}
-	})
+	}
+	if got := h.outages(); len(got) != 0 {
+		t.Fatalf("too early: %+v", got)
+	}
+	h.lastSync(11 * time.Minute)
+	s.reload()
+	_ = s.tick()
+	s.reload()
+	if o := h.outage(true, store.CauseReadFailed); !strings.Contains(o.Detail, "HTTP 400") {
+		t.Fatalf("outage = %+v", o)
+	}
 }
 
 func TestABriefFailureIsNoOutage(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		s := h.serve()
-		s.reload()
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
-		}
-		h.lastSync(9 * time.Minute)
-		h.gmail.FailNext(1, 400, nil)
-		_ = s.tick()
-		s.reload()
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
-		}
-		if got := h.outages(); len(got) != 0 {
-			t.Fatalf("outages = %+v", got)
-		}
-		if out := h.health(); !strings.Contains(out, "  ok  ") {
-			t.Fatalf("health = %s", out)
-		}
-	})
+	h := newHarness(t, storetest.DSN(t))
+	s := h.serve()
+	s.reload()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	h.lastSync(9 * time.Minute)
+	h.gmail.FailNext(1, 400, nil)
+	_ = s.tick()
+	s.reload()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.outages(); len(got) != 0 {
+		t.Fatalf("outages = %+v", got)
+	}
+	if out := h.health(); !strings.Contains(out, "  ok  ") {
+		t.Fatalf("health = %s", out)
+	}
 }
 
 func TestDowntimeShowsBeforeAndAfterServeReturns(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		h.lastSync(time.Hour)
-		out := h.health()
-		if !strings.Contains(out, "no_poll") || !strings.Contains(out, "open") || len(h.outages()) != 0 {
-			t.Fatalf("health = %s", out)
-		}
-		s := h.serve()
-		s.reload()
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
-		}
-		s.reload()
-		h.outage(false, store.CauseNoPoll)
-		if out := h.health(); !strings.Contains(out, "no_poll") || !strings.Contains(out, "late") || strings.Contains(out, "open") {
-			t.Fatalf("health = %s", out)
-		}
-	})
+	h := newHarness(t, storetest.DSN(t))
+	h.lastSync(time.Hour)
+	out := h.health()
+	if !strings.Contains(out, "no_poll") || !strings.Contains(out, "open") || len(h.outages()) != 0 {
+		t.Fatalf("health = %s", out)
+	}
+	s := h.serve()
+	s.reload()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	h.outage(false, store.CauseNoPoll)
+	if out := h.health(); !strings.Contains(out, "no_poll") || !strings.Contains(out, "late") || strings.Contains(out, "open") {
+		t.Fatalf("health = %s", out)
+	}
 }
 
 func TestReportMath(t *testing.T) {
@@ -307,7 +295,7 @@ func TestReportMath(t *testing.T) {
 }
 
 func TestHealthFlags(t *testing.T) {
-	h := newHarness(t, t.TempDir()+"/gna.db")
+	h := newHarness(t, storetest.DSN(t))
 	h.lastSync(time.Minute)
 	if out := h.health("--identity", "company"); strings.Contains(out, "billing") {
 		t.Fatalf("another identity's subscription: %s", out)
@@ -322,28 +310,26 @@ func TestHealthFlags(t *testing.T) {
 
 // A label given to older mail while the history was lost is not recovered, so MAIL must not say so.
 func TestAResyncMissesALabelOnOlderMail(t *testing.T) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		h := newHarness(t, dsn)
-		older := h.gmail.Add("older", []string{"INBOX"}, time.Now().Add(-48*time.Hour))
-		s := h.serve()
-		s.reload()
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
-		}
-		arrived := h.gmail.Add("arrived", []string{"Label_billing"}, time.Time{})
-		h.gmail.AddLabel(older, "Label_billing")
-		h.gmail.ExpireHistory()
-		if err := s.tick(); err != nil {
-			t.Fatal(err)
-		}
-		events, err := h.a.db.Events(t.Context(), h.sub.ID)
-		if err != nil || len(events) != 1 || events[0].ItemIDs[0] != arrived {
-			t.Fatalf("events = %+v, %v", events, err)
-		}
-		if o := h.outages(); len(o) != 1 || o[0].Recovered != store.RecoveredNewMail {
-			t.Fatalf("outages = %+v", o)
-		}
-	})
+	h := newHarness(t, storetest.DSN(t))
+	older := h.gmail.Add("older", []string{"INBOX"}, time.Now().Add(-48*time.Hour))
+	s := h.serve()
+	s.reload()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	arrived := h.gmail.Add("arrived", []string{"Label_billing"}, time.Time{})
+	h.gmail.AddLabel(older, "Label_billing")
+	h.gmail.ExpireHistory()
+	if err := s.tick(); err != nil {
+		t.Fatal(err)
+	}
+	events, err := h.a.db.Events(t.Context(), h.sub.ID)
+	if err != nil || len(events) != 1 || events[0].ItemIDs[0] != arrived {
+		t.Fatalf("events = %+v, %v", events, err)
+	}
+	if o := h.outages(); len(o) != 1 || o[0].Recovered != store.RecoveredNewMail {
+		t.Fatalf("outages = %+v", o)
+	}
 }
 
 func TestMailState(t *testing.T) {
@@ -371,7 +357,7 @@ func TestAMessageRefusedForAuthorizationIsRevokedAccess(t *testing.T) {
 func TestTheOutageThresholdFollowsALongPollInterval(t *testing.T) {
 	t.Setenv("GNA_SECRET_KEY", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
 	for interval, want := range map[string]time.Duration{"": 10 * time.Minute, "1m": 10 * time.Minute, "30m": time.Hour} {
-		t.Setenv("GNA_DATABASE_URL", t.TempDir()+"/gna.db")
+		t.Setenv("GNA_DATABASE_URL", storetest.DSN(t))
 		t.Setenv("GNA_POLL_INTERVAL", interval)
 		a, err := open(t.Context())
 		if err != nil {

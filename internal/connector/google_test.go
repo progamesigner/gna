@@ -52,7 +52,7 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	g := fakegmail.New(t)
-	db := storetest.Open(t, t.TempDir()+"/gna.db")
+	db := storetest.Open(t, storetest.DSN(t))
 	c := &connector.Google{Store: db, HTTP: g.Server.Client(),
 		AuthURL: "https://auth.invalid/auth", TokenURL: g.URL + "/token", UserInfoURL: g.URL + "/userinfo"}
 	if err := c.SetClient(t.Context(), oauth.Client{ID: "cid", Secret: "csecret"}); err != nil {

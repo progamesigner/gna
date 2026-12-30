@@ -7,13 +7,14 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/progamesigner/gna/internal/secret"
 )
 
 type Config struct {
-	// DatabaseURL is a SQLite path or a postgres:// URL.
 	DatabaseURL    string
 	Box            *secret.Box
 	PollInterval   time.Duration
@@ -30,8 +31,13 @@ func Load(env func(string) string) (Config, error) {
 		}
 		return fallback
 	}
-	c := Config{DatabaseURL: get("GNA_DATABASE_URL", "/data/gna.db")}
+	c := Config{DatabaseURL: env("GNA_DATABASE_URL")}
 	var errs []error
+	u, err := url.Parse(c.DatabaseURL)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") ||
+		!strings.HasPrefix(c.DatabaseURL, u.Scheme+"://") || (u.Host == "" && u.Path == "" && u.RawQuery == "") {
+		errs = append(errs, errors.New("set GNA_DATABASE_URL to a PostgreSQL URL starting with postgres:// or postgresql://"))
+	}
 	box, err := secret.Open(env("GNA_SECRET_KEY"))
 	if err != nil {
 		errs = append(errs, err)

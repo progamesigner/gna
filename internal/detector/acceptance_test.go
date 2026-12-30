@@ -35,19 +35,16 @@ type env struct {
 	sub   subscription.Subscription
 }
 
-// each runs f once per database backend with a fresh mailbox.
-func each(t *testing.T, f func(e *env)) {
-	storetest.Each(t, func(t *testing.T, dsn string) {
-		e := &env{
-			t:     t,
-			ctx:   t.Context(),
-			gmail: fakegmail.New(t),
-			dsn:   dsn,
-		}
-		e.open()
-		e.sub = storetest.Subscription(t, e.db, "personal", "billing", "me@example.com", label, "gmail-billing")
-		f(e)
-	})
+func newEnv(t *testing.T) *env {
+	e := &env{
+		t:     t,
+		ctx:   t.Context(),
+		gmail: fakegmail.New(t),
+		dsn:   storetest.DSN(t),
+	}
+	e.open()
+	e.sub = storetest.Subscription(t, e.db, "personal", "billing", "me@example.com", label, "gmail-billing")
+	return e
 }
 
 // open (re)opens the database and builds a fresh detector, as a restarted process would.
@@ -114,159 +111,142 @@ var baseline = detector.Outcome{Baseline: true}
 func events(n int) detector.Outcome { return detector.Outcome{Events: n} }
 
 func TestBaselineReportsNoExistingMail(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.gmail.Add("t-old", []string{label}, time.Time{})
-		e.tick(baseline)
-		e.tick(events(0))
-		if got := e.events(); len(got) != 0 {
-			t.Fatalf("events = %v", got)
-		}
-	})
+	e := newEnv(t)
+	e.gmail.Add("t-old", []string{label}, time.Time{})
+	e.tick(baseline)
+	e.tick(events(0))
+	if got := e.events(); len(got) != 0 {
+		t.Fatalf("events = %v", got)
+	}
 }
 
 func TestOnlyTheSubscribedLabelIsReported(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		e.gmail.Add("t-1", []string{"INBOX"}, time.Time{})
-		labelled := e.gmail.Add("t-2", []string{"INBOX", label}, time.Time{})
-		e.tick(events(1))
-		if got := e.messageIDs(); !slices.Equal(got, []string{labelled}) {
-			t.Fatalf("reported %v", got)
-		}
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	e.gmail.Add("t-1", []string{"INBOX"}, time.Time{})
+	labelled := e.gmail.Add("t-2", []string{"INBOX", label}, time.Time{})
+	e.tick(events(1))
+	if got := e.messageIDs(); !slices.Equal(got, []string{labelled}) {
+		t.Fatalf("reported %v", got)
+	}
 }
 
 func TestLabelAddedLaterReportsOnce(t *testing.T) {
-	each(t, func(e *env) {
-		e.tick(baseline)
-		id := e.gmail.Add("t-1", []string{"INBOX"}, time.Time{})
-		e.tick(events(0))
-		e.gmail.AddLabel(id, label)
-		e.tick(events(1))
-		e.tick(events(0))
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	id := e.gmail.Add("t-1", []string{"INBOX"}, time.Time{})
+	e.tick(events(0))
+	e.gmail.AddLabel(id, label)
+	e.tick(events(1))
+	e.tick(events(0))
 }
 
 func TestRepliesInOneTickBecomeOneEventPerThread(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		a := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		b := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		c := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		other := e.gmail.Add("thread-b", []string{label}, time.Time{})
-		e.tick(events(2))
+	e := newEnv(t)
+	e.tick(baseline)
+	a := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	b := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	c := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	other := e.gmail.Add("thread-b", []string{label}, time.Time{})
+	e.tick(events(2))
 
-		got := e.events()
-		if got[0].ObjectID != "thread-a" || !slices.Equal(got[0].ItemIDs, []string{a, b, c}) ||
-			got[1].ObjectID != "thread-b" || !slices.Equal(got[1].ItemIDs, []string{other}) {
-			t.Fatalf("events = %+v", got)
-		}
-	})
+	got := e.events()
+	if got[0].ObjectID != "thread-a" || !slices.Equal(got[0].ItemIDs, []string{a, b, c}) ||
+		got[1].ObjectID != "thread-b" || !slices.Equal(got[1].ItemIDs, []string{other}) {
+		t.Fatalf("events = %+v", got)
+	}
 }
 
 func TestDuplicatePushHintsDoNotNotifyTwice(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		w := e.worker(time.Hour)
-		eventually(t, "baseline", e.hasCursor)
+	e := newEnv(t)
+	w := e.worker(time.Hour)
+	eventually(t, "baseline", e.hasCursor)
 
-		e.gmail.Add("thread-a", []string{label}, time.Time{})
-		for range 5 {
-			w.Hint()
-		}
-		if _, err := w.TickNow(e.ctx); err != nil {
-			t.Fatal(err)
-		}
-		for range 5 {
-			w.Hint()
-		}
-		if _, err := w.TickNow(e.ctx); err != nil {
-			t.Fatal(err)
-		}
-		if got := e.events(); len(got) != 1 || got[0].ObjectID != "thread-a" {
-			t.Fatalf("events = %+v", got)
-		}
-	})
+	e.gmail.Add("thread-a", []string{label}, time.Time{})
+	for range 5 {
+		w.Hint()
+	}
+	if _, err := w.TickNow(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		w.Hint()
+	}
+	if _, err := w.TickNow(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.events(); len(got) != 1 || got[0].ObjectID != "thread-a" {
+		t.Fatalf("events = %+v", got)
+	}
 }
 
 func TestLaterReplyWakesTheThreadWithoutRepeats(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		first := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		e.tick(events(1))
-		reply := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		e.tick(events(1))
+	e := newEnv(t)
+	e.tick(baseline)
+	first := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	e.tick(events(1))
+	reply := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	e.tick(events(1))
 
-		got := e.events()
-		if !slices.Equal(got[0].ItemIDs, []string{first}) || !slices.Equal(got[1].ItemIDs, []string{reply}) {
-			t.Fatalf("events = %+v", got)
-		}
-		if got[0].ObjectID != got[1].ObjectID || got[0].IdempotencyKey == got[1].IdempotencyKey {
-			t.Fatalf("want same thread, different keys: %+v", got)
-		}
-	})
+	got := e.events()
+	if !slices.Equal(got[0].ItemIDs, []string{first}) || !slices.Equal(got[1].ItemIDs, []string{reply}) {
+		t.Fatalf("events = %+v", got)
+	}
+	if got[0].ObjectID != got[1].ObjectID || got[0].IdempotencyKey == got[1].IdempotencyKey {
+		t.Fatalf("want same thread, different keys: %+v", got)
+	}
 }
 
 func TestMissedPushIsCaughtByPeriodicPoll(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.worker(50 * time.Millisecond)
-		eventually(t, "baseline", e.hasCursor)
+	e := newEnv(t)
+	e.worker(50 * time.Millisecond)
+	eventually(t, "baseline", e.hasCursor)
 
-		// No hint is ever sent for this message.
-		id := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		eventually(t, "catch-up poll", func() bool { return slices.Equal(e.messageIDs(), []string{id}) })
-	})
+	// No hint is ever sent for this message.
+	id := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	eventually(t, "catch-up poll", func() bool { return slices.Equal(e.messageIDs(), []string{id}) })
 }
 
 func TestRestartDoesNotReportOldMail(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		w := e.worker(time.Hour)
-		eventually(t, "baseline", e.hasCursor)
-		id := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		if _, err := w.TickNow(e.ctx); err != nil {
-			t.Fatal(err)
-		}
+	e := newEnv(t)
+	w := e.worker(time.Hour)
+	eventually(t, "baseline", e.hasCursor)
+	id := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	if _, err := w.TickNow(e.ctx); err != nil {
+		t.Fatal(err)
+	}
 
-		// Stop everything and reopen the database: only SQLite survives a restart.
-		w.Stop()
-		if err := e.db.Close(); err != nil {
-			t.Fatal(err)
-		}
-		e.open()
-		out, err := e.worker(time.Hour).TickNow(e.ctx)
-		if err != nil || out != events(0) {
-			t.Fatalf("tick after restart = %+v, %v", out, err)
-		}
-		if got := e.messageIDs(); !slices.Equal(got, []string{id}) {
-			t.Fatalf("reported %v", got)
-		}
-	})
+	// Reopen the database with a fresh detector.
+	w.Stop()
+	if err := e.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.open()
+	out, err := e.worker(time.Hour).TickNow(e.ctx)
+	if err != nil || out != events(0) {
+		t.Fatalf("tick after restart = %+v, %v", out, err)
+	}
+	if got := e.messageIDs(); !slices.Equal(got, []string{id}) {
+		t.Fatalf("reported %v", got)
+	}
 }
 
 func TestReplayedHistoryRangeReportsNothing(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		c, _ := e.db.Cursor(e.ctx, e.sub.ID)
-		e.gmail.Add("thread-a", []string{label}, time.Time{})
-		e.gmail.Add("thread-b", []string{label}, time.Time{})
-		e.tick(events(2))
+	e := newEnv(t)
+	e.tick(baseline)
+	c, _ := e.db.Cursor(e.ctx, e.sub.ID)
+	e.gmail.Add("thread-a", []string{label}, time.Time{})
+	e.gmail.Add("thread-b", []string{label}, time.Time{})
+	e.tick(events(2))
 
-		// A crash before the cursor advanced: the same range is read again.
-		if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-		e.tick(events(0))
-		if got := e.events(); len(got) != 2 {
-			t.Fatalf("events = %+v", got)
-		}
-	})
+	// A crash before the cursor advanced: the same range is read again.
+	if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.tick(events(0))
+	if got := e.events(); len(got) != 2 {
+		t.Fatalf("events = %+v", got)
+	}
 }
 
 // setStatus changes the subscription the way `gna subscription disable` does from another process.
@@ -284,123 +264,113 @@ func (e *env) setStatus(status string) {
 
 // Archiving frees the slug: mail the archived subscription reported must not block its successor.
 func TestReusedSlugKeepsDetecting(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		old := e.gmail.Add("thread-a", []string{label}, time.Time{})
-		e.tick(events(1))
+	e := newEnv(t)
+	e.tick(baseline)
+	old := e.gmail.Add("thread-a", []string{label}, time.Time{})
+	e.tick(events(1))
 
-		e.setStatus(subscription.StatusArchived)
-		e.sub = storetest.Subscription(t, e.db, "personal", "billing", "me@example.com", label, "gmail-billing")
-		e.tick(baseline)
-		// The old message gets the label again, e.g. unsnoozed or moved back to the inbox.
-		e.gmail.AddLabel(old, label)
-		fresh := e.gmail.Add("thread-b", []string{label}, time.Time{})
-		e.tick(events(2))
-		if got := e.messageIDs(); !slices.Equal(got, []string{old, fresh}) {
-			t.Fatalf("reported %v", got)
-		}
-		e.tick(events(0))
-	})
+	e.setStatus(subscription.StatusArchived)
+	e.sub = storetest.Subscription(t, e.db, "personal", "billing", "me@example.com", label, "gmail-billing")
+	e.tick(baseline)
+	// The old message gets the label again, e.g. unsnoozed or moved back to the inbox.
+	e.gmail.AddLabel(old, label)
+	fresh := e.gmail.Add("thread-b", []string{label}, time.Time{})
+	e.tick(events(2))
+	if got := e.messageIDs(); !slices.Equal(got, []string{old, fresh}) {
+		t.Fatalf("reported %v", got)
+	}
+	e.tick(events(0))
 }
 
 // A poll can fire between `disable` and the next reload. It must not leave a cursor that
 // `enable` would continue from.
 func TestEnableTakesAFreshBaseline(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		m := &watch.Manager{FilterKeys: map[string]string{"gmail": "label"}, Store: e.db, Tick: e.d.Tick, Poll: time.Hour,
-			Backoff: watch.Backoff{Base: 10 * time.Millisecond, Max: 50 * time.Millisecond}, Log: quiet}
-		defer m.StopAll()
-		m.Reload(e.ctx)
-		eventually(t, "baseline", e.hasCursor)
+	e := newEnv(t)
+	m := &watch.Manager{FilterKeys: map[string]string{"gmail": "label"}, Store: e.db, Tick: e.d.Tick, Poll: time.Hour,
+		Backoff: watch.Backoff{Base: 10 * time.Millisecond, Max: 50 * time.Millisecond}, Log: quiet}
+	defer m.StopAll()
+	m.Reload(e.ctx)
+	eventually(t, "baseline", e.hasCursor)
 
-		e.setStatus(subscription.StatusDisabled)
-		_, _ = m.Worker("personal", "billing").TickNow(e.ctx)
-		m.Reload(e.ctx)
-		e.gmail.Add("while-disabled", []string{label}, time.Time{})
+	e.setStatus(subscription.StatusDisabled)
+	_, _ = m.Worker("personal", "billing").TickNow(e.ctx)
+	m.Reload(e.ctx)
+	e.gmail.Add("while-disabled", []string{label}, time.Time{})
 
-		e.setStatus(subscription.StatusActive)
-		m.Reload(e.ctx)
-		if _, err := m.Worker("personal", "billing").TickNow(e.ctx); err != nil {
-			t.Fatal(err)
-		}
-		if got := e.events(); len(got) != 0 {
-			t.Fatalf("mail from the disabled period was reported: %+v", got)
-		}
-	})
+	e.setStatus(subscription.StatusActive)
+	m.Reload(e.ctx)
+	if _, err := m.Worker("personal", "billing").TickNow(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.events(); len(got) != 0 {
+		t.Fatalf("mail from the disabled period was reported: %+v", got)
+	}
 }
 
 // Another replica may still run the old spec; it must not undo the new baseline.
 func TestStaleWorkerCannotMoveTheCursor(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		stale := e.sub
-		e.tick(baseline)
-		r, _ := e.db.SubscriptionBySlug(e.ctx, "personal", "billing")
-		r.Spec, _ = subscription.EncodeSpec("label", "Label_new")
-		r, err := e.db.UpdateSubscription(e.ctx, r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		e.sub, _ = r.Subscription("label")
-		e.tick(baseline)
-		id := e.gmail.Add("thread-a", []string{"Label_new"}, time.Time{})
-		_, _ = e.d.Tick(e.ctx, stale)
-		e.tick(events(1))
-		if got := e.messageIDs(); !slices.Equal(got, []string{id}) {
-			t.Fatalf("reported %v", got)
-		}
-	})
+	e := newEnv(t)
+	stale := e.sub
+	e.tick(baseline)
+	r, _ := e.db.SubscriptionBySlug(e.ctx, "personal", "billing")
+	r.Spec, _ = subscription.EncodeSpec("label", "Label_new")
+	r, err := e.db.UpdateSubscription(e.ctx, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.sub, _ = r.Subscription("label")
+	e.tick(baseline)
+	id := e.gmail.Add("thread-a", []string{"Label_new"}, time.Time{})
+	_, _ = e.d.Tick(e.ctx, stale)
+	e.tick(events(1))
+	if got := e.messageIDs(); !slices.Equal(got, []string{id}) {
+		t.Fatalf("reported %v", got)
+	}
 }
 
 func TestAllHistoryPagesAreFollowed(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		var ids []string
-		for range 5 {
-			ids = append(ids, e.gmail.Add("", []string{label}, time.Time{}))
-		}
-		e.tick(events(5))
-		if got := e.messageIDs(); !slices.Equal(got, ids) {
-			t.Fatalf("reported %v, want %v", got, ids)
-		}
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	var ids []string
+	for range 5 {
+		ids = append(ids, e.gmail.Add("", []string{label}, time.Time{}))
+	}
+	e.tick(events(5))
+	if got := e.messageIDs(); !slices.Equal(got, ids) {
+		t.Fatalf("reported %v, want %v", got, ids)
+	}
 }
 
 // Only a resync that moved the cursor leaves its notice: not a failed one, nor a dry run.
 func TestExpiredCursorLeavesOneNotice(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		e.gmail.ExpireHistory()
-		e.gmail.Add("thread-a", []string{label}, time.Time{})
-		if p, err := e.d.DryRun(e.ctx, e.sub); err != nil || len(p.Events) != 1 {
-			t.Fatalf("dry run = %+v, %v", p, err)
+	e := newEnv(t)
+	e.tick(baseline)
+	e.gmail.ExpireHistory()
+	e.gmail.Add("thread-a", []string{label}, time.Time{})
+	if p, err := e.d.DryRun(e.ctx, e.sub); err != nil || len(p.Events) != 1 {
+		t.Fatalf("dry run = %+v, %v", p, err)
+	}
+	working := e.d.Sources
+	gm := *working["gmail"].(*gmail.Source)
+	gm.Client = func(string) *gmail.Client {
+		c := e.gmail.Client()
+		c.Retries, c.HTTP = 0, &http.Client{Transport: noMessages{}}
+		return c
+	}
+	e.d.Sources = map[string]source.Source{"gmail": &gm}
+	for range 2 {
+		if _, err := e.d.Tick(e.ctx, e.sub); err == nil {
+			t.Fatal("want a failed resync")
 		}
-		working := e.d.Sources
-		gm := *working["gmail"].(*gmail.Source)
-		gm.Client = func(string) *gmail.Client {
-			c := e.gmail.Client()
-			c.Retries, c.HTTP = 0, &http.Client{Transport: noMessages{}}
-			return c
-		}
-		e.d.Sources = map[string]source.Source{"gmail": &gm}
-		for range 2 {
-			if _, err := e.d.Tick(e.ctx, e.sub); err == nil {
-				t.Fatal("want a failed resync")
-			}
-		}
-		if n, _ := e.db.Notices(e.ctx); len(n) != 0 {
-			t.Fatalf("notices before the resync = %+v", n)
-		}
-		e.d.Sources = working
-		e.tick(events(1))
-		if n, _ := e.db.Notices(e.ctx); len(n) != 1 || n[0].Kind != store.NoticeCursorExpired {
-			t.Fatalf("notices = %+v", n)
-		}
-	})
+	}
+	if n, _ := e.db.Notices(e.ctx); len(n) != 0 {
+		t.Fatalf("notices before the resync = %+v", n)
+	}
+	e.d.Sources = working
+	e.tick(events(1))
+	if n, _ := e.db.Notices(e.ctx); len(n) != 1 || n[0].Kind != store.NoticeCursorExpired {
+		t.Fatalf("notices = %+v", n)
+	}
 }
 
 // noMessages is a Gmail that cannot list messages.
@@ -415,120 +385,114 @@ func (noMessages) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // A resync reads a limited number of pages. When mail may lie beyond them, a notice says so.
 func TestResyncBeyondTheLimitLeavesANotice(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		e.gmail.ExpireHistory()
-		for range 25 { // the fake lists 2 per page, so 10 pages hold 20
-			e.gmail.Add("", []string{label}, time.Time{})
-		}
-		e.tick(events(20))
-		gaps, err := e.db.Outages(e.ctx, e.sub.ID, time.Time{}, time.Now().Add(time.Minute))
-		if err != nil || len(gaps) != 1 || gaps[0].Recovered != store.RecoveredNone || gaps[0].RecoveredItems == nil || *gaps[0].RecoveredItems != 20 {
-			t.Fatalf("truncated scan = %+v, %v", gaps, err)
-		}
-		notices, _ := e.db.Notices(e.ctx)
-		if !slices.ContainsFunc(notices, func(n store.Notice) bool { return strings.Contains(n.Detail, "older mail may be missing") }) {
-			t.Fatalf("5 messages were dropped; notices = %+v", notices)
-		}
-	})
+	e := newEnv(t)
+	e.tick(baseline)
+	e.gmail.ExpireHistory()
+	for range 25 { // the fake lists 2 per page, so 10 pages hold 20
+		e.gmail.Add("", []string{label}, time.Time{})
+	}
+	e.tick(events(20))
+	gaps, err := e.db.Outages(e.ctx, e.sub.ID, time.Time{}, time.Now().Add(time.Minute))
+	if err != nil || len(gaps) != 1 || gaps[0].Recovered != store.RecoveredNone || gaps[0].RecoveredItems == nil || *gaps[0].RecoveredItems != 20 {
+		t.Fatalf("truncated scan = %+v, %v", gaps, err)
+	}
+	notices, _ := e.db.Notices(e.ctx)
+	if !slices.ContainsFunc(notices, func(n store.Notice) bool { return strings.Contains(n.Detail, "older mail may be missing") }) {
+		t.Fatalf("5 messages were dropped; notices = %+v", notices)
+	}
 }
 
 func TestExpiredCursorResyncsOnce(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		now := time.Now()
-		e.gmail.Add("t-ancient", []string{label}, now.Add(-30*24*time.Hour))
-		e.tick(baseline)
-		seen := e.gmail.Add("t-seen", []string{label}, time.Time{})
-		e.tick(events(1))
+	e := newEnv(t)
+	now := time.Now()
+	e.gmail.Add("t-ancient", []string{label}, now.Add(-30*24*time.Hour))
+	e.tick(baseline)
+	seen := e.gmail.Add("t-seen", []string{label}, time.Time{})
+	e.tick(events(1))
 
-		// Gmail drops our history window while mail keeps arriving.
-		e.gmail.ExpireHistory()
-		var gap []string
-		for _, thread := range []string{"t-gap-1", "t-gap-2", "t-gap-3"} {
-			gap = append(gap, e.gmail.Add(thread, []string{label}, time.Time{}))
-		}
-		e.tick(events(3))
-		if got := e.messageIDs(); !slices.Equal(got, append([]string{seen}, gap...)) {
-			t.Fatalf("reported %v", got)
-		}
-		notices, _ := e.db.Notices(e.ctx)
-		if len(notices) != 1 || notices[0].Kind != "cursor_expired" || notices[0].Subject != "billing" {
-			t.Fatalf("notices = %+v", notices)
-		}
+	// Gmail drops our history window while mail keeps arriving.
+	e.gmail.ExpireHistory()
+	var gap []string
+	for _, thread := range []string{"t-gap-1", "t-gap-2", "t-gap-3"} {
+		gap = append(gap, e.gmail.Add(thread, []string{label}, time.Time{}))
+	}
+	e.tick(events(3))
+	if got := e.messageIDs(); !slices.Equal(got, append([]string{seen}, gap...)) {
+		t.Fatalf("reported %v", got)
+	}
+	notices, _ := e.db.Notices(e.ctx)
+	if len(notices) != 1 || notices[0].Kind != "cursor_expired" || notices[0].Subject != "billing" {
+		t.Fatalf("notices = %+v", notices)
+	}
 
-		// The new cursor works and nothing repeats.
-		later := e.gmail.Add("t-later", []string{label}, time.Time{})
-		e.tick(events(1))
-		if got := e.messageIDs(); got[len(got)-1] != later || len(got) != 5 {
-			t.Fatalf("reported %v", got)
-		}
-	})
+	// The new cursor works and nothing repeats.
+	later := e.gmail.Add("t-later", []string{label}, time.Time{})
+	e.tick(events(1))
+	if got := e.messageIDs(); got[len(got)-1] != later || len(got) != 5 {
+		t.Fatalf("reported %v", got)
+	}
 }
 
 func TestResyncCountsNewItemsOnce(t *testing.T) {
-	each(t, func(e *env) {
-		t := e.t
-		e.tick(baseline)
-		before, err := e.db.Cursor(e.ctx, e.sub.ID)
-		if err != nil {
-			t.Fatal(err)
+	e := newEnv(t)
+	e.tick(baseline)
+	before, err := e.db.Cursor(e.ctx, e.sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.gmail.ExpireHistory()
+	a := e.gmail.Add("same", []string{label}, time.Time{})
+	b := e.gmail.Add("same", []string{label}, time.Time{})
+	e.gmail.RepeatFirstPage()
+	position, err := e.gmail.Client().Profile(e.ctx)
+	if err != nil || position == before.Position {
+		t.Fatalf("profile = %s, %v", position, err)
+	}
+	check := func(position string, counts ...int) {
+		t.Helper()
+		h, err := e.db.Health(e.ctx, e.sub.Identity, time.Time{})
+		if err != nil || len(h) != 1 || h[0].Cursor == nil || h[0].Cursor.Position != position || len(h[0].Outages) != len(counts) {
+			t.Fatalf("health = %+v, %v", h, err)
 		}
-		e.gmail.ExpireHistory()
-		a := e.gmail.Add("same", []string{label}, time.Time{})
-		b := e.gmail.Add("same", []string{label}, time.Time{})
-		e.gmail.RepeatFirstPage()
-		position, err := e.gmail.Client().Profile(e.ctx)
-		if err != nil || position == before.Position {
-			t.Fatalf("profile = %s, %v", position, err)
-		}
-		check := func(position string, counts ...int) {
-			t.Helper()
-			h, err := e.db.Health(e.ctx, e.sub.Identity, time.Time{})
-			if err != nil || len(h) != 1 || h[0].Cursor == nil || h[0].Cursor.Position != position || len(h[0].Outages) != len(counts) {
-				t.Fatalf("health = %+v, %v", h, err)
-			}
-			for i, want := range counts {
-				o := h[0].Outages[i]
-				if o.RecoveredItems == nil || *o.RecoveredItems != want {
-					t.Fatalf("outage %d = %+v, want %d new items", i, o, want)
-				}
+		for i, want := range counts {
+			o := h[0].Outages[i]
+			if o.RecoveredItems == nil || *o.RecoveredItems != want {
+				t.Fatalf("outage %d = %+v, want %d new items", i, o, want)
 			}
 		}
-		if p, err := e.d.DryRun(e.ctx, e.sub); err != nil || len(p.Events) != 1 {
-			t.Fatalf("preview = %+v, %v", p, err)
-		}
-		check(before.Position)
-		stale := e.sub
-		stale.Version++
-		if _, err := e.d.Tick(e.ctx, stale); !errors.Is(err, store.ErrConflict) {
-			t.Fatalf("stale tick = %v", err)
-		}
-		check(before.Position)
-		if len(e.events()) != 0 {
-			t.Fatal("uncommitted events")
-		}
-		e.tick(events(1))
-		check(position, 2)
-		if err := e.db.Close(); err != nil {
-			t.Fatal(err)
-		}
-		e.open()
-		sink := newFakeHuginn(t)
-		e.useHuginn(sink)
-		e.tick(events(0))
-		check(position, 2)
-		if err := e.db.PutCursor(e.ctx, e.sub, before.Position, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-		e.tick(events(0))
-		check(position, 2, 0)
-		if len(sink.requests()) != 0 {
-			t.Fatal("replay sent Shadow mail")
-		}
-		if got := e.events(); len(got) != 1 || got[0].Status != store.StatusShadow || !slices.Equal(got[0].ItemIDs, []string{a, b}) {
-			t.Fatalf("events = %+v", got)
-		}
-	})
+	}
+	if p, err := e.d.DryRun(e.ctx, e.sub); err != nil || len(p.Events) != 1 {
+		t.Fatalf("preview = %+v, %v", p, err)
+	}
+	check(before.Position)
+	stale := e.sub
+	stale.Version++
+	if _, err := e.d.Tick(e.ctx, stale); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale tick = %v", err)
+	}
+	check(before.Position)
+	if len(e.events()) != 0 {
+		t.Fatal("uncommitted events")
+	}
+	e.tick(events(1))
+	check(position, 2)
+	if err := e.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.open()
+	sink := newFakeHuginn(t)
+	e.useHuginn(sink)
+	e.tick(events(0))
+	check(position, 2)
+	if err := e.db.PutCursor(e.ctx, e.sub, before.Position, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.tick(events(0))
+	check(position, 2, 0)
+	if len(sink.requests()) != 0 {
+		t.Fatal("replay sent Shadow mail")
+	}
+	if got := e.events(); len(got) != 1 || got[0].Status != store.StatusShadow || !slices.Equal(got[0].ItemIDs, []string{a, b}) {
+		t.Fatalf("events = %+v", got)
+	}
 }

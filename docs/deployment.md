@@ -15,7 +15,7 @@ database and set with `gna` commands.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GNA_DATABASE_URL` | `/data/gna.db` | A SQLite path, or a `postgres://` or `postgresql://` address |
+| `GNA_DATABASE_URL` | required | A `postgres://` or `postgresql://` address |
 | `GNA_SECRET_KEY` | required | 32 bytes in base64. Make one with `gna key generate` |
 | `GNA_POLL_INTERVAL` | `5m` | How often each subscription is polled. Above `5m` it also raises the [outage threshold](health.md#what-counts-as-an-outage) |
 | `GNA_RELOAD_INTERVAL` | `1m` | How often `serve` reads subscriptions and connectors again |
@@ -43,13 +43,9 @@ again, authorize each account again and set each sink again.
 
 ## The database
 
-A value that starts with `postgres://` or `postgresql://` is PostgreSQL.
-Anything else is the path of a SQLite file, which Gná creates if it is
-missing. The directory must exist and be writable.
-
-SQLite runs in write-ahead mode, so the file has `-wal` and `-shm` files
-beside it. Back them up together. Other `gna` commands can use the file while
-`serve` runs.
+Create a PostgreSQL database and set `GNA_DATABASE_URL` to its connection
+URL. The database user needs permission to create and alter tables in the
+target schema. CI tests with PostgreSQL 18.
 
 Every command that opens the database first brings its tables up to date.
 Upgrades only go forward, so back up the database before you run a newer
@@ -65,17 +61,10 @@ use the same tables.
 
 ### Upgrade to 0.3.0
 
-Back up the database first. For PostgreSQL you can do this while Gná runs.
+Back up the database first. You can do this while Gná runs.
 
 ```sh
 pg_dump --format=custom --file=gna-before-0.3.0.dump gna
-```
-
-For SQLite, take a consistent snapshot with the SQLite CLI.
-
-```sh
-mkdir gna-before-0.3.0
-sqlite3 gna.db ".backup gna-before-0.3.0/gna.db"
 ```
 
 Start version 0.3.0. The first command applies migrations 3 through 5 to a
@@ -91,15 +80,9 @@ report old mail again. Gná keeps polling only until you configure
 
 To go back to 0.2.0, stop `serve` and restore the backup. If you configured
 Pub/Sub, Gmail still publishes to the topic until its `watch` expires, and
-0.2.0 does not read it. For SQLite, delete `gna.db`, `gna.db-wal` and
-`gna.db-shm`, then copy the files back:
+0.2.0 does not read it.
 
-```sh
-rm -f gna.db gna.db-wal gna.db-shm
-cp -a gna-before-0.3.0/gna.db* .
-```
-
-For PostgreSQL, restore into an empty database. Run this as an administrator,
+Restore into an empty database. Run this as an administrator,
 such as `postgres`, and replace `ROLE` with the user in `GNA_DATABASE_URL`.
 Otherwise the tables belong to the administrator and Gná stops with
 `permission denied for schema public`:
@@ -124,15 +107,7 @@ version 2, newer than this gna knows (1)`. The only way back is a backup from
 before the upgrade, so make one first.
 
 1. Stop `gna serve`.
-2. Back up the database. For SQLite, copy the file and, if they exist, the
-   `-wal` and `-shm` files beside it:
-
-   ```sh
-   mkdir gna-before-0.2.0
-   cp -a gna.db* gna-before-0.2.0/
-   ```
-
-   For PostgreSQL, `gna` here is the database's name:
+2. Back up the database. `gna` here is the database's name:
 
    ```sh
    pg_dump --format=custom --file=gna-before-0.2.0.dump gna
@@ -145,9 +120,8 @@ report old mail again. [`gna health`](health.md) knows nothing from before the
 last successful poll of the old version. If `serve` was stopped for longer
 than the outage threshold, the upgrade itself shows up as an outage.
 
-To go back to 0.1.2, stop `serve` and restore the backup. For SQLite, delete
-`gna.db`, `gna.db-wal` and `gna.db-shm`, then copy the files back. For
-PostgreSQL, restore into an empty database as an administrator. `ROLE` is the
+To go back to 0.1.2, stop `serve` and restore the backup.
+Restore into an empty database as an administrator. `ROLE` is the
 user in `GNA_DATABASE_URL`:
 
 ```sh
@@ -183,46 +157,15 @@ A stable release `v0.1.0` is tagged `0.1.0`, `0.1` and `latest`; from version
 1 on there is also a tag for the major version. A prerelease gets only its
 full version.
 
-The image contains only the binary, at `/gna`, and runs as user 65532. Its
-default database is the SQLite file `/data/gna.db`.
-
-Mount a named volume at `/data` to keep the database:
+The image runs `/gna` as user 65532. It works with a read-only filesystem.
+Set `GNA_DATABASE_URL` to a PostgreSQL URL reachable from the container.
+For an empty database, generate a key and save it for later commands.
+For an existing database, use its original key.
 
 ```sh
 export GNA_SECRET_KEY="$(docker run --rm ghcr.io/progamesigner/gna:latest key generate)"
-docker run --rm -v gna:/data -e GNA_SECRET_KEY \
+docker run --rm --read-only -e GNA_DATABASE_URL -e GNA_SECRET_KEY \
   ghcr.io/progamesigner/gna:latest status
-```
-
-Keep the key: every later command on that volume needs the same one. Without
-`-v`, Docker makes an unnamed volume for each container, and `--rm` deletes it
-when the container exits.
-
-With a read-only root filesystem, only `/data` has to be writable. For a first
-look, memory is enough, and that database is gone when the container exits:
-
-```sh
-docker run --rm --read-only --tmpfs /data:uid=65532,gid=65532 \
-  -e GNA_SECRET_KEY ghcr.io/progamesigner/gna:latest status
-```
-
-A directory of the host that you mount at `/data` has to be writable by user
-65532. The image cannot change its owner.
-
-### Volumes from version 0.1.1 and earlier
-
-In the images of version 0.1.1 and earlier, `/data` belonged to root, so Gná
-failed with `unable to open database file`. A named volume that is still empty
-after that needs no repair: Docker gives it the right owner when a newer image
-first mounts it.
-
-A volume that already holds files keeps its owner, for example when you ran
-version 0.1.1 or earlier with `--user 0`. A newer image fails on it with
-`attempt to write a readonly database`. Stop every container that uses the
-volume, back it up, and give its files to user 65532:
-
-```sh
-docker run --rm -v gna:/data busybox chown -R 65532:65532 /data
 ```
 
 ## Kubernetes

@@ -1,6 +1,6 @@
 # Development
 
-You need Go 1.27.5 or newer. Docker is needed only for the image check.
+You need Go 1.27.5 or newer. Database tests need PostgreSQL. The image check needs Docker.
 
 ## Checks
 
@@ -17,8 +17,7 @@ CI also builds `./cmd/gna` with `CGO_ENABLED=0` for Linux, macOS and Windows
 on amd64 and arm64, so a dependency that needs cgo breaks the build. After
 building the image, it checks that `gna version` matches the `VERSION` file
 and that `connector list`, `subscription list` and `status` run in the
-container on the image's default storage, on a new named volume, and on a
-tmpfs with a read-only root filesystem.
+container with a read-only filesystem against PostgreSQL 18.
 
 ## Tests
 
@@ -28,17 +27,15 @@ the OAuth token endpoint and injected failures. `internal/fakepubsub` is an
 in-memory Pub/Sub pull and acknowledge server. The fake Huginn is in
 `internal/detector/huginn_test.go`.
 
-Tests that touch the database run on SQLite. They also run on PostgreSQL when
-`GNA_TEST_POSTGRES_URL` names a server, each test in a schema of its own that
-it drops afterwards:
+Set `GNA_TEST_POSTGRES_URL` to a test database where the user can create
+schemas. Each test creates its own schema and drops it afterwards.
 
 ```sh
 GNA_TEST_POSTGRES_URL='postgres://postgres:test@localhost:5432/gna?sslmode=disable' \
   go test -race ./...
 ```
 
-Without the variable the PostgreSQL half does not run, and neither does the
-test that compares the two schemas. CI sets it, with PostgreSQL 18.
+Without the variable, Go skips database tests. CI sets it.
 
 | Behaviour | Tests |
 |---|---|
@@ -54,7 +51,7 @@ test that compares the two schemas. CI sets it, with PostgreSQL 18.
 | Starting, stopping and pausing subscriptions | `internal/watch/manager_test.go` |
 | Consent, grant checks and revoked tokens | `internal/connector/google_test.go`, `internal/oauth/oauth_test.go` |
 | Encryption of stored secrets | `internal/secret/secret_test.go`, `internal/store/store_test.go` |
-| Migrations and the two schemas | `internal/store/migrate_test.go` |
+| Migrations and upgrades | `internal/store/migrate_test.go` |
 | The commands and their output | `cmd/gna` |
 
 ## How a poll runs
@@ -74,16 +71,13 @@ A new kind of source implements `source.Source`. Gmail's is in
 
 ## The database schema
 
-SQLite and PostgreSQL have the same tables, columns, constraint names and
-indexes. The schema uses singular table names, an `id` identity key, business
-keys as named unique constraints, `timestamptz` and `jsonb` columns (text with
-checks in SQLite), and a CHECK on every status column.
+The schema uses singular table names, an `id` identity key, business keys as
+named unique constraints, `timestamptz` and `jsonb` columns, and a CHECK on
+every status column.
 
-A migration is one file for each database, with the same name, under
-`internal/store/migrations/postgres` and `internal/store/migrations/sqlite`,
-plus an entry in `internal/store/migrate.go`. Migrations only go forward. To
-undo one, add another. The files are split on `;`, so a comment cannot contain
-one.
+Add each migration as a SQL file under `internal/store/migrations/postgres`
+and list it in `internal/store/migrate.go`. Gná runs each file in its own
+transaction. Migrations only go forward. To undo one, add another.
 
 ## Releases
 

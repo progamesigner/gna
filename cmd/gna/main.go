@@ -74,7 +74,7 @@ const usage = `Usage: gna <command>
                                           back to Shadow mode for that pair
   sink list
 
-Environment: GNA_DATABASE_URL (SQLite path or postgres:// URL), GNA_SECRET_KEY, and for
+Environment: GNA_DATABASE_URL (required PostgreSQL URL), GNA_SECRET_KEY, and for
 serve GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL.
 `
 

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/progamesigner/gna/internal/subscription"
@@ -77,14 +76,14 @@ func (s *Store) CreateSubscription(ctx context.Context, r SubscriptionRecord) (S
 	} else if !errors.Is(err, ErrNotFound) {
 		return SubscriptionRecord{}, err
 	}
-	now := s.ts(time.Now())
+	now := time.Now()
 	var id int64
-	err := s.db.QueryRowContext(ctx, s.q(`
+	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO subscription (identity, slug, connector_id, source, spec, spec_version, route_config, status,
 			managed_by, source_ref, version, archived_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?) RETURNING id`),
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, NULL, $11, $11) RETURNING id`,
 		r.Identity, r.Slug, r.ConnectorID, r.Source, string(r.Spec), r.SpecVersion, string(r.RouteConfig), r.Status,
-		r.ManagedBy, nullText(r.SourceRef), now, now).Scan(&id)
+		r.ManagedBy, nullText(r.SourceRef), now).Scan(&id)
 	if err != nil {
 		return SubscriptionRecord{}, err
 	}
@@ -95,8 +94,8 @@ const subscriptionColumns = `s.id, s.identity, s.slug, s.connector_id, c.kind, c
 	s.route_config, s.status, s.managed_by, COALESCE(s.source_ref, ''), s.version, s.archived_at, s.created_at, s.updated_at, s.tracked_since`
 
 func (s *Store) subscriptions(ctx context.Context, db querier, where string, args ...any) ([]SubscriptionRecord, error) {
-	rows, err := db.QueryContext(ctx, s.q(`SELECT `+subscriptionColumns+`
-		FROM subscription s JOIN connector c ON c.id = s.connector_id WHERE `+where), args...)
+	rows, err := db.QueryContext(ctx, `SELECT `+subscriptionColumns+`
+		FROM subscription s JOIN connector c ON c.id = s.connector_id WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -106,14 +105,14 @@ func (s *Store) subscriptions(ctx context.Context, db querier, where string, arg
 		var r SubscriptionRecord
 		var kind string
 		var spec, route jsonText
-		var archived, created, updated, tracked stamp
+		var archived, tracked sql.NullTime
 		if err := rows.Scan(&r.ID, &r.Identity, &r.Slug, &r.ConnectorID, &kind, &r.Account, &r.Source, &spec, &r.SpecVersion,
-			&route, &r.Status, &r.ManagedBy, &r.SourceRef, &r.Version, &archived, &created, &updated, &tracked); err != nil {
+			&route, &r.Status, &r.ManagedBy, &r.SourceRef, &r.Version, &archived, &r.CreatedAt, &r.UpdatedAt, &tracked); err != nil {
 			return nil, err
 		}
 		r.ConnectorRef = ConnectorRef(kind, r.Account)
 		r.Spec, r.RouteConfig = json.RawMessage(spec), json.RawMessage(route)
-		r.ArchivedAt, r.CreatedAt, r.UpdatedAt, r.TrackedSince = archived.Time, created.Time, updated.Time, tracked.Time
+		r.ArchivedAt, r.TrackedSince = archived.Time, tracked.Time
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -131,25 +130,19 @@ func (s *Store) one(ctx context.Context, where string, args ...any) (Subscriptio
 }
 
 func (s *Store) SubscriptionByID(ctx context.Context, id int64) (SubscriptionRecord, error) {
-	return s.one(ctx, `s.id = ?`, id)
+	return s.one(ctx, `s.id = $1`, id)
 }
 
 // SubscriptionBySlug returns identity's unarchived subscription named slug.
 func (s *Store) SubscriptionBySlug(ctx context.Context, identity, slug string) (SubscriptionRecord, error) {
-	return s.one(ctx, `s.identity = ? AND s.slug = ? AND s.status <> 'archived'`, identity, slug)
+	return s.one(ctx, `s.identity = $1 AND s.slug = $2 AND s.status <> 'archived'`, identity, slug)
 }
 
 // Subscriptions lists subscriptions in the given statuses (all when none), by identity and slug.
 func (s *Store) Subscriptions(ctx context.Context, identity string, statuses ...string) ([]SubscriptionRecord, error) {
-	where := []string{"(CAST(? AS TEXT) = '' OR s.identity = ?)"}
-	args := []any{identity, identity}
-	if len(statuses) > 0 {
-		where = append(where, "s.status IN (?"+strings.Repeat(", ?", len(statuses)-1)+")")
-		for _, st := range statuses {
-			args = append(args, st)
-		}
-	}
-	return s.subscriptions(ctx, s.db, strings.Join(where, " AND ")+` ORDER BY s.identity, s.slug, s.id`, args...)
+	return s.subscriptions(ctx, s.db, `($1 = '' OR s.identity = $1)
+		AND (COALESCE(cardinality($2::text[]), 0) = 0 OR s.status = ANY($2))
+		ORDER BY s.identity, s.slug, s.id`, identity, statuses)
 }
 
 // UpdateSubscription writes r's connector, spec, route and status if the row is still
@@ -163,7 +156,7 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 	}
 	defer func() { _ = tx.Rollback() }()
 	var was string
-	err = tx.QueryRowContext(ctx, s.q(`SELECT status FROM subscription WHERE id = ?`), r.ID).Scan(&was)
+	err = tx.QueryRowContext(ctx, `SELECT status FROM subscription WHERE id = $1`, r.ID).Scan(&was)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SubscriptionRecord{}, ErrNotFound
 	}
@@ -173,13 +166,13 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 	now := time.Now()
 	var archived any
 	if r.Status == subscription.StatusArchived {
-		archived = s.ts(now)
+		archived = now
 	}
-	n, err := s.exec(ctx, tx, `
-		UPDATE subscription SET connector_id = ?, spec = ?, spec_version = ?, route_config = ?, status = ?,
-			archived_at = ?, version = version + 1, updated_at = ?
-		WHERE id = ? AND version = ? AND status <> 'archived'`,
-		r.ConnectorID, string(r.Spec), r.SpecVersion, string(r.RouteConfig), r.Status, archived, s.ts(now), r.ID, r.Version)
+	n, err := exec(ctx, tx, `
+		UPDATE subscription SET connector_id = $1, spec = $2, spec_version = $3, route_config = $4, status = $5,
+			archived_at = $6, version = version + 1, updated_at = $7
+		WHERE id = $8 AND version = $9 AND status <> 'archived'`,
+		r.ConnectorID, string(r.Spec), r.SpecVersion, string(r.RouteConfig), r.Status, archived, now, r.ID, r.Version)
 	if err != nil {
 		return SubscriptionRecord{}, err
 	}
@@ -187,8 +180,8 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 		return SubscriptionRecord{}, ErrConflict
 	}
 	if r.Status == subscription.StatusArchived {
-		if _, err := s.exec(ctx, tx, `UPDATE event SET next_attempt_at = NULL, status = ?, last_error = ?, updated_at = ? WHERE subscription_id = ? AND status = ?`,
-			StatusShadow, "cancelled: the subscription was archived", s.ts(now), r.ID, StatusPending); err != nil {
+		if _, err := exec(ctx, tx, `UPDATE event SET next_attempt_at = NULL, status = $1, last_error = $2, updated_at = $3 WHERE subscription_id = $4 AND status = $5`,
+			StatusShadow, "cancelled: the subscription was archived", now, r.ID, StatusPending); err != nil {
 			return SubscriptionRecord{}, err
 		}
 	}
@@ -198,7 +191,7 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 		}
 	}
 	if r.Status != subscription.StatusActive || was != subscription.StatusActive {
-		if _, err := s.exec(ctx, tx, `DELETE FROM subscription_cursor WHERE subscription_id = ?`, r.ID); err != nil {
+		if _, err := exec(ctx, tx, `DELETE FROM subscription_cursor WHERE subscription_id = $1`, r.ID); err != nil {
 			return SubscriptionRecord{}, err
 		}
 	}
