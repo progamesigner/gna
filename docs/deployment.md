@@ -61,16 +61,13 @@ use the same tables.
 
 ### Upgrade to 0.3.0
 
-Back up the database first. You can do this while Gná runs.
+[Back up the database](#back-up-and-restore) first. You can do this while Gná
+runs. Then start version 0.3.0. The first command applies migrations 3
+through 5 to a 0.2.0 database. Version 0.1.2 and earlier can upgrade directly,
+but read [Upgrade to 0.2.0](#upgrade-to-020) too.
 
-```sh
-pg_dump --format=custom --file=gna-before-0.3.0.dump gna
-```
-
-Start version 0.3.0. The first command applies migrations 3 through 5 to a
-0.2.0 database. Version 0.1.2 and earlier can upgrade directly. During a
-rolling update, running 0.2.0 processes can still read and write but ignore
-delivery delays. Finish replacing them before relying on backoff. A new
+During a rolling update, running 0.2.0 processes can still read and write but
+ignore delivery delays. Finish replacing them before relying on backoff. A new
 0.2.0 process refuses schema version 5. Check the new version with
 `gna subscription check` and `gna health`.
 
@@ -78,63 +75,47 @@ Cursors, events and event keys stay as they are, so the upgrade does not
 report old mail again. Gná keeps polling only until you configure
 [Gmail Pub/Sub](subscriptions.md#push-notifications-gmail-watch-and-pubsub).
 
-To go back to 0.2.0, stop `serve` and restore the backup. If you configured
-Pub/Sub, Gmail still publishes to the topic until its `watch` expires, and
-0.2.0 does not read it.
-
-Restore into an empty database. Run this as an administrator,
-such as `postgres`, and replace `ROLE` with the user in `GNA_DATABASE_URL`.
-Otherwise the tables belong to the administrator and Gná stops with
-`permission denied for schema public`:
-
-```sh
-dropdb gna
-createdb -O ROLE gna
-pg_restore --no-owner --role=ROLE --dbname=gna gna-before-0.3.0.dump
-```
-
-Whatever Gná recorded after the backup is lost, including events, outages and
-changes to accounts, subscriptions and sinks. Version 0.2.0 then reads the
-mail since the backup again. In Shadow mode it only records that mail again.
-With a sink it sends those events a second time. They use the same key format,
-so Huginn recognizes the ones whose newest message is the same.
+To go back to 0.2.0, restore the backup. If you configured Pub/Sub, Gmail
+still publishes to the topic until its `watch` expires, and 0.2.0 does not
+read it.
 
 ### Upgrade to 0.2.0
 
-Version 0.2.0 changes the tables the first time any of its commands opens the
-database. After that, version 0.1.2 and earlier stop with `database schema is
-version 2, newer than this gna knows (1)`. The only way back is a backup from
-before the upgrade, so make one first.
-
-1. Stop `gna serve`.
-2. Back up the database. `gna` here is the database's name:
-
-   ```sh
-   pg_dump --format=custom --file=gna-before-0.2.0.dump gna
-   ```
-
-3. Start version 0.2.0.
+Stop `gna serve` and [back up the database](#back-up-and-restore) before you
+start version 0.2.0. The first command that opens the database changes its
+tables. After that, version 0.1.2 and earlier stop with `database schema is
+version 2, newer than this gna knows (1)`, and restoring the backup is the only
+way back.
 
 Cursors, events and event keys stay as they are, so the upgrade does not
 report old mail again. [`gna health`](health.md) knows nothing from before the
 last successful poll of the old version. If `serve` was stopped for longer
 than the outage threshold, the upgrade itself shows up as an outage.
 
-To go back to 0.1.2, stop `serve` and restore the backup.
-Restore into an empty database as an administrator. `ROLE` is the
-user in `GNA_DATABASE_URL`:
+### Back up and restore
+
+`gna` at the end is the database's name:
+
+```sh
+pg_dump --format=custom --file=gna-before-upgrade.dump gna
+```
+
+To restore, stop `serve` and run this as an administrator, such as `postgres`.
+Replace `ROLE` with the user in `GNA_DATABASE_URL`. Otherwise the tables belong
+to the administrator and Gná stops with `permission denied for schema public`:
 
 ```sh
 dropdb gna
 createdb -O ROLE gna
-pg_restore --no-owner --role=ROLE --dbname=gna gna-before-0.2.0.dump
+pg_restore --no-owner --role=ROLE --dbname=gna gna-before-upgrade.dump
 ```
 
 Whatever Gná recorded after the backup is lost, including events, outages and
-changes to accounts, subscriptions and sinks. Version 0.1.2 then reads the
+changes to accounts, subscriptions and sinks. The older version then reads the
 mail since the backup again. In Shadow mode it only records that mail again.
-With a sink it sends those events a second time. They use the same key format,
-so Huginn recognizes the ones whose newest message is the same.
+With a sink it sends those events a second time. Versions 0.1.1 to 0.3.0 use
+the same key format, so Huginn recognizes the events whose newest message is
+the same.
 
 ## Binaries
 

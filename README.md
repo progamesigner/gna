@@ -149,21 +149,6 @@ and connectors within a minute and needs no restart.
 | Change the code, run the checks or cut a release | [Development](docs/development.md) |
 | Change the code with a coding agent | [AGENTS.md](AGENTS.md) |
 
-## Development
-
-From a checkout with Go 1.27.5 or newer:
-
-```sh
-test -z "$(gofmt -l cmd internal)"
-go vet ./...
-go test -race ./...
-```
-
-Tests use a fake Google and a fake Huginn. Database tests are skipped unless
-you set `GNA_TEST_POSTGRES_URL` to a test database before running them.
-[Development](docs/development.md) covers the PostgreSQL tests and the rest
-of what CI runs.
-
 ## License
 
 The source code and documentation for Gná are licensed under the [Apache License 2.0](LICENSE). Third-party licenses are included in `/licenses` in container images and in the separate release license archive.

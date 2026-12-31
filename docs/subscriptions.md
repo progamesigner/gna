@@ -113,7 +113,7 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
   [outage threshold](health.md#what-counts-as-an-outage), Gná writes one
   `push_failed` notice for each account with a Gmail watch. The next one can
   only follow after Pub/Sub has answered a pull again. The time starts again
-  when `serve` restarts. Until then the failure is only in the log of `serve`;
+  when `serve` restarts or the Pub/Sub settings change. Until then the failure is only in the log of `serve`;
   `gna status` and `gna health` do not show it.
 - Pub/Sub holds a pull open while there are no messages, so 90 seconds without
   an answer are not a failure. They do not end one either, but after five such
@@ -142,8 +142,8 @@ four fields with the event:
 When an event lists several messages, the fields describe the one that
 Gmail received last and that is not marked as an automatic reply. If all of
 them are, they describe the one received last. The order in which they got the
-label does not matter. An automatic reply therefore does not hide a person's reply that came
-in the same poll.
+label does not matter. An automatic reply therefore does not hide a person's
+reply that came in the same poll.
 
 `yes` means a header says that the message is an automatic reply:
 `Auto-Submitted: auto-replied`, `X-Autoreply`, `X-Autorespond` or
