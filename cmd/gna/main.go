@@ -96,14 +96,16 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case cmd == "version":
 		fmt.Fprintln(out, version)
 		return nil
-	case len(args) == 0 || args[0] == "serve":
+	case len(args) == 0 || cmd == "serve":
 		return serve(ctx)
 	case cmd == "key generate":
 		fmt.Fprintln(out, secret.NewKey())
 		return nil
-	case args[0] == "help" || args[0] == "-h" || args[0] == "--help":
+	case args[0] == "help" || args[0] == "-h" || args[0] == "--help" || cmd == "serve -h" || cmd == "serve --help":
 		fmt.Fprint(out, usage)
 		return nil
+	case args[0] == "serve":
+		return fmt.Errorf("serve takes no arguments, got %q; run gna --help", args[1:])
 	}
 	app, err := open()
 	if err != nil {

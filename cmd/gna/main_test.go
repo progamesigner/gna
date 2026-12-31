@@ -26,6 +26,16 @@ func TestConnectorAddRequiresIdentity(t *testing.T) {
 	}
 }
 
+func TestServeTakesNoArguments(t *testing.T) {
+	var out bytes.Buffer
+	if err := run(t.Context(), []string{"serve", "--help"}, nil, &out); err != nil || out.String() != usage {
+		t.Fatalf("help = %q, %v", out.String(), err)
+	}
+	if err := run(t.Context(), []string{"serve", "typo"}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "typo") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestConnectorListShowsIdentity(t *testing.T) {
 	db := storetest.Open(t, storetest.DSN(t))
 	if _, err := db.PutConnector(t.Context(), "company", "google", "me@example.com", nil, struct{}{}); err != nil {
