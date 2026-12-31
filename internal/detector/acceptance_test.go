@@ -451,7 +451,7 @@ func TestResyncCountsNewItemsOnce(t *testing.T) {
 	}
 	check := func(position string, counts ...int) {
 		t.Helper()
-		h, err := e.db.Health(e.ctx, e.sub.Identity, time.Time{})
+		h, err := e.db.Health(e.ctx, e.sub.Identity, time.Time{}, time.Now())
 		if err != nil || len(h) != 1 || h[0].Cursor == nil || h[0].Cursor.Position != position || len(h[0].Outages) != len(counts) {
 			t.Fatalf("health = %+v, %v", h, err)
 		}

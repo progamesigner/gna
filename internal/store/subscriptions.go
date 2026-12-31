@@ -32,7 +32,6 @@ type SubscriptionRecord struct {
 	ArchivedAt time.Time
 	// TrackedSince is the first sync whose outages are on record; zero before one.
 	TrackedSince time.Time
-	CreatedAt    time.Time
 	UpdatedAt    time.Time
 }
 
@@ -61,13 +60,6 @@ func (r SubscriptionRecord) Subscription(filterKey string) (subscription.Subscri
 		ConnectorID: r.ConnectorID, Account: r.Account, Filter: filter, Trigger: route.Trigger, SpecHash: hash, Version: r.Version}, nil
 }
 
-func nullText(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
-}
-
 // CreateSubscription inserts r as version 1. The database refuses a connector of
 // another identity and a slug already used by an unarchived subscription of r.Identity.
 func (s *Store) CreateSubscription(ctx context.Context, r SubscriptionRecord) (SubscriptionRecord, error) {
@@ -83,7 +75,7 @@ func (s *Store) CreateSubscription(ctx context.Context, r SubscriptionRecord) (S
 			managed_by, source_ref, version, archived_at, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, NULL, $11, $11) RETURNING id`,
 		r.Identity, r.Slug, r.ConnectorID, r.Source, string(r.Spec), r.SpecVersion, string(r.RouteConfig), r.Status,
-		r.ManagedBy, nullText(r.SourceRef), now).Scan(&id)
+		r.ManagedBy, null(r.SourceRef), now).Scan(&id)
 	if err != nil {
 		return SubscriptionRecord{}, err
 	}
@@ -91,31 +83,24 @@ func (s *Store) CreateSubscription(ctx context.Context, r SubscriptionRecord) (S
 }
 
 const subscriptionColumns = `s.id, s.identity, s.slug, s.connector_id, c.kind, c.account, s.source, s.spec, s.spec_version,
-	s.route_config, s.status, s.managed_by, COALESCE(s.source_ref, ''), s.version, s.archived_at, s.created_at, s.updated_at, s.tracked_since`
+	s.route_config, s.status, s.managed_by, COALESCE(s.source_ref, ''), s.version, s.archived_at, s.updated_at, s.tracked_since`
 
 func (s *Store) subscriptions(ctx context.Context, db querier, where string, args ...any) ([]SubscriptionRecord, error) {
-	rows, err := db.QueryContext(ctx, `SELECT `+subscriptionColumns+`
+	return query(ctx, db, scanSubscription, `SELECT `+subscriptionColumns+`
 		FROM subscription s JOIN connector c ON c.id = s.connector_id WHERE `+where, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []SubscriptionRecord
-	for rows.Next() {
-		var r SubscriptionRecord
-		var kind string
-		var spec, route jsonText
-		var archived, tracked sql.NullTime
-		if err := rows.Scan(&r.ID, &r.Identity, &r.Slug, &r.ConnectorID, &kind, &r.Account, &r.Source, &spec, &r.SpecVersion,
-			&route, &r.Status, &r.ManagedBy, &r.SourceRef, &r.Version, &archived, &r.CreatedAt, &r.UpdatedAt, &tracked); err != nil {
-			return nil, err
-		}
-		r.ConnectorRef = ConnectorRef(kind, r.Account)
-		r.Spec, r.RouteConfig = json.RawMessage(spec), json.RawMessage(route)
-		r.ArchivedAt, r.TrackedSince = archived.Time, tracked.Time
-		out = append(out, r)
-	}
-	return out, rows.Err()
+}
+
+func scanSubscription(row row) (SubscriptionRecord, error) {
+	var r SubscriptionRecord
+	var kind string
+	var spec, route jsonText
+	var archived, tracked sql.NullTime
+	err := row.Scan(&r.ID, &r.Identity, &r.Slug, &r.ConnectorID, &kind, &r.Account, &r.Source, &spec, &r.SpecVersion,
+		&route, &r.Status, &r.ManagedBy, &r.SourceRef, &r.Version, &archived, &r.UpdatedAt, &tracked)
+	r.ConnectorRef = ConnectorRef(kind, r.Account)
+	r.Spec, r.RouteConfig = json.RawMessage(spec), json.RawMessage(route)
+	r.ArchivedAt, r.TrackedSince = archived.Time, tracked.Time
+	return r, err
 }
 
 func (s *Store) one(ctx context.Context, where string, args ...any) (SubscriptionRecord, error) {

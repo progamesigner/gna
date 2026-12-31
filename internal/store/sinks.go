@@ -10,12 +10,10 @@ import (
 // Sink is where one identity's events for one trigger go. Its token is stored
 // encrypted and read only through SinkToken.
 type Sink struct {
-	ID        int64
 	Identity  string
 	Trigger   string
 	Kind      string
 	BaseURL   string
-	CreatedAt time.Time
 	UpdatedAt time.Time
 }
 
@@ -39,9 +37,9 @@ func (s *Store) PutSink(ctx context.Context, identity, trigger, kind, baseURL, t
 func (s *Store) SinkToken(ctx context.Context, identity, trigger string) (Sink, string, error) {
 	k := Sink{Identity: identity, Trigger: trigger}
 	var sealed string
-	err := s.db.QueryRowContext(ctx, `SELECT id, kind, base_url, sealed_token, created_at, updated_at
+	err := s.db.QueryRowContext(ctx, `SELECT kind, base_url, sealed_token, updated_at
 		FROM sink WHERE identity = $1 AND trigger_name = $2`, identity, trigger,
-	).Scan(&k.ID, &k.Kind, &k.BaseURL, &sealed, &k.CreatedAt, &k.UpdatedAt)
+	).Scan(&k.Kind, &k.BaseURL, &sealed, &k.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return k, "", ErrNotFound
 	}
@@ -54,21 +52,11 @@ func (s *Store) SinkToken(ctx context.Context, identity, trigger string) (Sink, 
 
 // Sinks lists every sink, without tokens, by identity and trigger.
 func (s *Store) Sinks(ctx context.Context) ([]Sink, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, identity, trigger_name, kind, base_url, created_at, updated_at
-		FROM sink ORDER BY identity, trigger_name`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Sink
-	for rows.Next() {
+	return query(ctx, s.db, func(r row) (Sink, error) {
 		var k Sink
-		if err := rows.Scan(&k.ID, &k.Identity, &k.Trigger, &k.Kind, &k.BaseURL, &k.CreatedAt, &k.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, k)
-	}
-	return out, rows.Err()
+		err := r.Scan(&k.Identity, &k.Trigger, &k.Kind, &k.BaseURL, &k.UpdatedAt)
+		return k, err
+	}, `SELECT identity, trigger_name, kind, base_url, updated_at FROM sink ORDER BY identity, trigger_name`)
 }
 
 func (s *Store) RemoveSink(ctx context.Context, identity, trigger string) error {

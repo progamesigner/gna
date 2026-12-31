@@ -220,7 +220,7 @@ func TestHealthIsOneSnapshotWhilePollsGoOn(t *testing.T) {
 			running = false
 		default:
 		}
-		got, err := reader.Health(ctx, "personal", at(0))
+		got, err := reader.Health(ctx, "personal", at(0), at(0))
 		if err != nil || len(got) != 1 {
 			t.Fatalf("%+v, %v", got, err)
 		}
@@ -240,7 +240,7 @@ func TestHealthKeepsIdentitiesApart(t *testing.T) {
 	storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
 	storetest.Subscription(t, db, "company", "billing", "work@example.com", "L", "t")
 	for identity, want := range map[string]int{"personal": 1, "company": 1, "other": 0, "": 2} {
-		got, err := db.Health(t.Context(), identity, at(0))
+		got, err := db.Health(t.Context(), identity, at(0), at(0))
 		if err != nil || len(got) != want || want == 1 && got[0].Identity != identity {
 			t.Fatalf("%q: %+v, %v", identity, got, err)
 		}

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -28,7 +27,6 @@ type GmailWatch struct {
 	ExpiresAt         time.Time
 	RenewedAt         time.Time
 	LastError         string
-	LastErrorAt       time.Time
 	WarnedAt          time.Time
 	ExpiredNotifiedAt time.Time
 }
@@ -49,32 +47,20 @@ func (w GmailWatch) State(now time.Time, warnBefore time.Duration) string {
 	}
 }
 
-// ReconcileCatchup records newly discovered items caught by a periodic fallback poll.
-type ReconcileCatchup struct {
-	Items      int
-	RecordedAt time.Time
-}
-
 const gmailWatchColumns = `w.connector_id, c.identity, c.account, w.topic, w.label_ids, w.history_id,
-	w.expires_at, w.renewed_at, w.last_error, w.last_error_at, w.warned_at, w.expired_notified_at`
+	w.expires_at, w.renewed_at, w.last_error, w.warned_at, w.expired_notified_at`
 
-func scanGmailWatch(row interface{ Scan(...any) error }) (GmailWatch, error) {
+func scanGmailWatch(r row) (GmailWatch, error) {
 	var w GmailWatch
 	var labels []byte
-	var expires, renewed, lastErr, warned, expiredNotified sql.NullTime
-	if err := row.Scan(&w.ConnectorID, &w.Identity, &w.Account, &w.Topic, &labels, &w.HistoryID,
-		&expires, &renewed, &w.LastError, &lastErr, &warned, &expiredNotified); err != nil {
+	var expires, renewed, warned, expiredNotified sql.NullTime
+	if err := r.Scan(&w.ConnectorID, &w.Identity, &w.Account, &w.Topic, &labels, &w.HistoryID,
+		&expires, &renewed, &w.LastError, &warned, &expiredNotified); err != nil {
 		return w, err
 	}
-	if err := json.Unmarshal(labels, &w.LabelIDs); err != nil {
-		return w, err
-	}
-	w.ExpiresAt = expires.Time
-	w.RenewedAt = renewed.Time
-	w.LastErrorAt = lastErr.Time
-	w.WarnedAt = warned.Time
-	w.ExpiredNotifiedAt = expiredNotified.Time
-	return w, nil
+	w.ExpiresAt, w.RenewedAt, w.WarnedAt, w.ExpiredNotifiedAt = expires.Time, renewed.Time, warned.Time, expiredNotified.Time
+	err := json.Unmarshal(labels, &w.LabelIDs)
+	return w, err
 }
 
 // GmailWatch returns the stored watch state for connectorID, or nil when none exists.
@@ -94,33 +80,17 @@ func (s *Store) GmailWatch(ctx context.Context, connectorID int64) (*GmailWatch,
 
 // GmailWatches returns Gmail watch records, filtered by identity unless it is empty.
 func (s *Store) GmailWatches(ctx context.Context, identity string) ([]GmailWatch, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return query(ctx, s.db, scanGmailWatch, `
 		SELECT `+gmailWatchColumns+`
 		FROM gmail_watch w JOIN connector c ON c.id = w.connector_id
 		WHERE $1 = '' OR c.identity = $1
 		ORDER BY c.identity, c.account`, identity)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []GmailWatch
-	for rows.Next() {
-		w, err := scanGmailWatch(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, w)
-	}
-	return out, rows.Err()
 }
 
 // SaveGmailWatch records a successful users.watch registration or renewal. If the
 // connector's previous watch had already expired without a watch_expired notice, it
 // records that notice in the same transaction before replacing the expiration.
 func (s *Store) SaveGmailWatch(ctx context.Context, connectorID int64, topic string, labelIDs []string, historyID string, expiresAt, now time.Time, clearNotices bool) error {
-	if labelIDs == nil {
-		labelIDs = []string{}
-	}
 	labelsJSON, _ := json.Marshal(labelIDs)
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -129,63 +99,43 @@ func (s *Store) SaveGmailWatch(ctx context.Context, connectorID int64, topic str
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	query := `SELECT expires_at, last_error, expired_notified_at FROM gmail_watch WHERE connector_id = $1 FOR UPDATE`
-	var prevExpires, prevExpiredNotified sql.NullTime
-	var prevLastError string
-	var expiredNotice *Notice
-	err = tx.QueryRowContext(ctx, query, connectorID).Scan(&prevExpires, &prevLastError, &prevExpiredNotified)
+	var expires, warned, notified sql.NullTime
+	var lastError string
+	err = tx.QueryRowContext(ctx, `SELECT expires_at, last_error, warned_at, expired_notified_at
+		FROM gmail_watch WHERE connector_id = $1 FOR UPDATE`, connectorID).Scan(&expires, &lastError, &warned, &notified)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if err == nil && prevExpires.Valid && !prevExpires.Time.After(now) && !prevExpiredNotified.Valid {
-		detail := fmt.Sprintf("Gmail watch expired at %s before renewal; fallback polling continued", prevExpires.Time.UTC().Format(time.RFC3339))
-		if prevLastError != "" {
-			detail += " (last error: " + prevLastError + ")"
+	var expiredNotice *Notice
+	if expires.Valid && !expires.Time.After(now) && !notified.Valid {
+		detail := fmt.Sprintf("Gmail watch expired at %s before renewal; fallback polling continued", expires.Time.UTC().Format(time.RFC3339))
+		if lastError != "" {
+			detail += " (last error: " + lastError + ")"
 		}
 		expiredNotice = &Notice{Kind: NoticeWatchExpired, ConnectorID: connectorID, Detail: detail}
 		if err := s.insertNotice(ctx, tx, *expiredNotice, now); err != nil {
 			return err
 		}
+		if !expiresAt.After(now) { // the new expiration is past too, and this notice covers it
+			notified = sql.NullTime{Time: now, Valid: true}
+			if !warned.Valid {
+				warned = notified
+			}
+		}
 	}
-
-	switch {
-	case clearNotices:
-		_, err = exec(ctx, tx, `
-			INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
-				last_error, last_error_at, warned_at, expired_notified_at, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, '', NULL, NULL, NULL, $6, $6)
-			ON CONFLICT (connector_id) DO UPDATE SET
-				topic = excluded.topic, label_ids = excluded.label_ids, history_id = excluded.history_id,
-				expires_at = excluded.expires_at, renewed_at = excluded.renewed_at,
-				last_error = '', last_error_at = NULL, warned_at = NULL, expired_notified_at = NULL,
-				updated_at = excluded.updated_at`,
-			connectorID, topic, string(labelsJSON), historyID, expiresAt, now)
-	case expiredNotice != nil && !expiresAt.After(now):
-		// Keep the newly recorded watch_expired marker when the returned expiration is already past.
-		_, err = exec(ctx, tx, `
-			INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
-				last_error, last_error_at, warned_at, expired_notified_at, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, '', NULL, $6, $6, $6, $6)
-			ON CONFLICT (connector_id) DO UPDATE SET
-				topic = excluded.topic, label_ids = excluded.label_ids, history_id = excluded.history_id,
-				expires_at = excluded.expires_at, renewed_at = excluded.renewed_at,
-				last_error = '', last_error_at = NULL,
-				warned_at = COALESCE(gmail_watch.warned_at, excluded.warned_at),
-				expired_notified_at = COALESCE(gmail_watch.expired_notified_at, excluded.expired_notified_at),
-				updated_at = excluded.updated_at`,
-			connectorID, topic, string(labelsJSON), historyID, expiresAt, now)
-	default:
-		_, err = exec(ctx, tx, `
-			INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
-				last_error, last_error_at, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, '', NULL, $6, $6)
-			ON CONFLICT (connector_id) DO UPDATE SET
-				topic = excluded.topic, label_ids = excluded.label_ids, history_id = excluded.history_id,
-				expires_at = excluded.expires_at, renewed_at = excluded.renewed_at,
-				last_error = '', last_error_at = NULL, updated_at = excluded.updated_at`,
-			connectorID, topic, string(labelsJSON), historyID, expiresAt, now)
+	if clearNotices {
+		warned, notified = sql.NullTime{}, sql.NullTime{}
 	}
-	if err != nil {
+	if _, err := exec(ctx, tx, `
+		INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
+			warned_at, expired_notified_at, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $6, $6)
+		ON CONFLICT (connector_id) DO UPDATE SET
+			topic = excluded.topic, label_ids = excluded.label_ids, history_id = excluded.history_id,
+			expires_at = excluded.expires_at, renewed_at = excluded.renewed_at, last_error = '', last_error_at = NULL,
+			warned_at = excluded.warned_at, expired_notified_at = excluded.expired_notified_at,
+			updated_at = excluded.updated_at`,
+		connectorID, topic, string(labelsJSON), historyID, expiresAt, now, warned, notified); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -201,11 +151,7 @@ func (s *Store) SaveGmailWatch(ctx context.Context, connectorID int64, topic str
 // for the same topic and labels keeps its expiration and notification markers. One for
 // other settings is forgotten, because it does not deliver what they ask for.
 func (s *Store) RecordGmailWatchError(ctx context.Context, connectorID int64, topic string, labelIDs []string, errMsg string, now time.Time) error {
-	if labelIDs == nil {
-		labelIDs = []string{}
-	}
 	labelsJSON, _ := json.Marshal(labelIDs)
-	msg := cleanError(errMsg)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -224,7 +170,7 @@ func (s *Store) RecordGmailWatchError(ctx context.Context, connectorID int64, to
 		VALUES ($1, $2, $3, '', NULL, NULL, $4, $5, $5, $5)
 		ON CONFLICT (connector_id) DO UPDATE SET
 			last_error = excluded.last_error, last_error_at = excluded.last_error_at, updated_at = excluded.updated_at`,
-		connectorID, topic, string(labelsJSON), msg, now); err != nil {
+		connectorID, topic, string(labelsJSON), clean(errMsg, 500), now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -311,38 +257,13 @@ func (s *Store) DeleteGmailWatches(ctx context.Context) error {
 	return err
 }
 
-// Catchups returns fallback-poll catch-up rows for subscriptionID in [from, to], oldest first.
-func (s *Store) Catchups(ctx context.Context, subscriptionID int64, from, to time.Time) ([]ReconcileCatchup, error) {
-	return s.catchups(ctx, s.db, `subscription_id = $1 AND recorded_at >= $2 AND recorded_at <= $3`,
-		subscriptionID, from, to)
+// Fallback counts the new items that fallback polls of a subscription caught from from to to.
+func (s *Store) Fallback(ctx context.Context, subscriptionID int64, from, to time.Time) (int, error) {
+	return fallback(ctx, s.db, subscriptionID, from, to)
 }
 
-func (s *Store) catchups(ctx context.Context, db querier, where string, args ...any) ([]ReconcileCatchup, error) {
-	rows, err := db.QueryContext(ctx, `SELECT items, recorded_at FROM reconcile_catchup WHERE `+where+` ORDER BY recorded_at, id`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []ReconcileCatchup
-	for rows.Next() {
-		var c ReconcileCatchup
-		if err := rows.Scan(&c.Items, &c.RecordedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
-// cleanText drops what PostgreSQL refuses to store.
-func cleanText(s string) string {
-	return strings.ReplaceAll(strings.ToValidUTF8(s, "\ufffd"), "\x00", "")
-}
-
-func cleanError(s string) string {
-	s = cleanText(s)
-	if r := []rune(s); len(r) > 500 {
-		s = string(r[:500])
-	}
-	return s
+func fallback(ctx context.Context, db querier, subscriptionID int64, from, to time.Time) (n int, err error) {
+	err = db.QueryRowContext(ctx, `SELECT COALESCE(sum(items), 0) FROM reconcile_catchup
+		WHERE subscription_id = $1 AND recorded_at BETWEEN $2 AND $3`, subscriptionID, from, to).Scan(&n)
+	return n, err
 }

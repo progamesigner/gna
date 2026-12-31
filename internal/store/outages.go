@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/progamesigner/gna/internal/subscription"
@@ -107,14 +106,14 @@ type Health struct {
 	Cursor *Cursor
 	// Outages are those that had not ended before the period, oldest first.
 	Outages []Outage
-	// Catchups are fallback-poll catch-up rows recorded since from, oldest first.
-	Catchups []ReconcileCatchup
+	// Fallback counts the new items that fallback polls caught in the period.
+	Fallback int
 }
 
 // Health reads the unarchived subscriptions, of one identity unless it is empty, with
-// their cursors and the outages since from. It is one snapshot: a poll that finishes
+// their cursors and what happened between from and to. It is one snapshot: a poll that finishes
 // meanwhile shows in all of it or in none.
-func (s *Store) Health(ctx context.Context, identity string, from time.Time) ([]Health, error) {
+func (s *Store) Health(ctx context.Context, identity string, from, to time.Time) ([]Health, error) {
 	opts := &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}
 	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
@@ -135,7 +134,7 @@ func (s *Store) Health(ctx context.Context, identity string, from time.Time) ([]
 		if h.Outages, err = s.outages(ctx, tx, `subscription_id = $1 AND (ended_at IS NULL OR ended_at >= $2)`, r.ID, from); err != nil {
 			return nil, err
 		}
-		if h.Catchups, err = s.catchups(ctx, tx, `subscription_id = $1 AND recorded_at >= $2`, r.ID, from); err != nil {
+		if h.Fallback, err = fallback(ctx, tx, r.ID, from, to); err != nil {
 			return nil, err
 		}
 		out = append(out, h)
@@ -150,27 +149,20 @@ func (s *Store) Outages(ctx context.Context, subscriptionID int64, from, to time
 }
 
 func (s *Store) outages(ctx context.Context, db querier, where string, args ...any) ([]Outage, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id, started_at, ended_at, causes, detail, COALESCE(recovered, ''), recovered_items
+	return query(ctx, db, scanOutage, `SELECT id, started_at, ended_at, causes, detail, COALESCE(recovered, ''), recovered_items
 		FROM sync_outage WHERE `+where+` ORDER BY started_at, id`, args...)
-	if err != nil {
-		return nil, err
+}
+
+func scanOutage(r row) (Outage, error) {
+	var o Outage
+	var ended sql.NullTime
+	var causes []byte
+	if err := r.Scan(&o.ID, &o.StartedAt, &ended, &causes, &o.Detail, &o.Recovered, &o.RecoveredItems); err != nil {
+		return o, err
 	}
-	defer rows.Close()
-	var out []Outage
-	for rows.Next() {
-		var o Outage
-		var ended sql.NullTime
-		var causes []byte
-		if err := rows.Scan(&o.ID, &o.StartedAt, &ended, &causes, &o.Detail, &o.Recovered, &o.RecoveredItems); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(causes, &o.Causes); err != nil {
-			return nil, err
-		}
-		o.EndedAt = ended.Time
-		out = append(out, o)
-	}
-	return out, rows.Err()
+	o.EndedAt = ended.Time
+	err := json.Unmarshal(causes, &o.Causes)
+	return o, err
 }
 
 func (s *Store) openOutage(ctx context.Context, tx *sql.Tx, subscriptionID int64) (*Outage, error) {
@@ -188,11 +180,7 @@ func (s *Store) saveOutage(ctx context.Context, tx *sql.Tx, subscriptionID int64
 	if o.StartedAt.After(now) {
 		o.StartedAt = now
 	}
-	o.Detail = strings.ReplaceAll(strings.ToValidUTF8(o.Detail, "\ufffd"), "\x00", "") // PostgreSQL refuses these
-	if detail := []rune(o.Detail); len(detail) > 500 {
-		o.Detail = string(detail[:500])
-	}
-	args := []any{string(causes), o.Detail, nullTS(o.EndedAt), nullText(o.Recovered), o.RecoveredItems, now, o.StartedAt}
+	args := []any{string(causes), clean(o.Detail, 500), null(o.EndedAt), null(o.Recovered), o.RecoveredItems, now, o.StartedAt}
 	if o.ID != 0 {
 		_, err := exec(ctx, tx, `UPDATE sync_outage SET causes = $1, detail = $2, ended_at = $3, recovered = $4, recovered_items = $5, updated_at = $6, started_at = $7 WHERE id = $8`,
 			append(args, o.ID)...)

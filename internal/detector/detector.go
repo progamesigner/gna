@@ -99,20 +99,17 @@ func (d *Detector) Tick(ctx context.Context, sub subscription.Subscription) (Out
 	if res.Baseline {
 		return Outcome{Baseline: true}, d.Store.PutCursor(ctx, sub, res.Version, time.Now())
 	}
-	fallback := false
+	record := d.Store.Record
 	if TriggerFromContext(ctx) == TriggerPoll && d.PushActive != nil {
 		active, err := d.PushActive(ctx, sub)
 		if err != nil {
 			return Outcome{}, fmt.Errorf("check push mode: %w", err)
 		}
-		fallback = active
+		if active {
+			record = d.Store.RecordFallback
+		}
 	}
-	var events []store.Event
-	if fallback {
-		events, err = d.Store.RecordFallback(ctx, sub, res.Changes, res.Version, time.Now(), status(sink), res.Losses...)
-	} else {
-		events, err = d.Store.Record(ctx, sub, res.Changes, res.Version, time.Now(), status(sink), res.Losses...)
-	}
+	events, err := record(ctx, sub, res.Changes, res.Version, time.Now(), status(sink), res.Losses...)
 	if err != nil {
 		return Outcome{}, err
 	}

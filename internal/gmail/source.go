@@ -55,9 +55,6 @@ func (s *Source) Observe(ctx context.Context, sub subscription.Subscription, cur
 	if err != nil {
 		return source.Result{}, err
 	}
-	if version == "" {
-		version = cursor.Position
-	}
 	found, err := s.describe(ctx, c, sub, cursor, changes(records, sub.Filter))
 	return source.Result{Version: version, Changes: found}, err
 }

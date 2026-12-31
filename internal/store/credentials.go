@@ -70,7 +70,6 @@ type Connector struct {
 	Scopes     []string
 	Status     string
 	VerifiedAt time.Time
-	CreatedAt  time.Time
 }
 
 const (
@@ -111,7 +110,7 @@ func (s *Store) PutConnector(ctx context.Context, identity, kind, account string
 	scopesJSON, _ := json.Marshal(scopes)
 	now := time.Now()
 	c := Connector{Identity: identity, Kind: kind, Account: strings.ToLower(account), Scopes: scopes,
-		Status: ConnectorActive, VerifiedAt: now, CreatedAt: now}
+		Status: ConnectorActive, VerifiedAt: now}
 	n, err := exec(ctx, s.db, `
 		INSERT INTO connector (identity, kind, account, scopes, sealed_token, status, verified_at, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $7)
@@ -134,18 +133,16 @@ func (s *Store) PutConnector(ctx context.Context, identity, kind, account string
 	return stored, nil
 }
 
-const connectorColumns = `id, identity, kind, account, scopes, status, verified_at, created_at`
+const connectorColumns = `id, identity, kind, account, scopes, status, verified_at`
 
-func scanConnector(row interface{ Scan(...any) error }) (Connector, error) {
+func scanConnector(r row) (Connector, error) {
 	var c Connector
 	var scopes []byte
-	if err := row.Scan(&c.ID, &c.Identity, &c.Kind, &c.Account, &scopes, &c.Status, &c.VerifiedAt, &c.CreatedAt); err != nil {
+	if err := r.Scan(&c.ID, &c.Identity, &c.Kind, &c.Account, &scopes, &c.Status, &c.VerifiedAt); err != nil {
 		return c, err
 	}
-	if err := json.Unmarshal(scopes, &c.Scopes); err != nil {
-		return c, err
-	}
-	return c, nil
+	err := json.Unmarshal(scopes, &c.Scopes)
+	return c, err
 }
 
 // Connector reads a connector by its ref, e.g. google:me@example.com.
@@ -163,20 +160,7 @@ func (s *Store) Connector(ctx context.Context, ref string) (Connector, error) {
 }
 
 func (s *Store) Connectors(ctx context.Context) ([]Connector, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+connectorColumns+` FROM connector ORDER BY kind, account`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Connector
-	for rows.Next() {
-		c, err := scanConnector(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return query(ctx, s.db, scanConnector, `SELECT `+connectorColumns+` FROM connector ORDER BY kind, account`)
 }
 
 // ConnectorToken decrypts a connector's token into out. A removed connector has none.

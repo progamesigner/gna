@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -64,11 +65,39 @@ func exec(ctx context.Context, db querier, query string, args ...any) (int64, er
 	return res.RowsAffected()
 }
 
-func nullTS(t time.Time) any {
-	if t.IsZero() {
+type row interface{ Scan(...any) error }
+
+// query returns every row of a query, read by scan.
+func query[T any](ctx context.Context, db querier, scan func(row) (T, error), q string, args ...any) ([]T, error) {
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []T
+	for rows.Next() {
+		v, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// null is v, or NULL for its zero value.
+func null[T comparable](v T) any {
+	var zero T
+	if v == zero {
 		return nil
 	}
-	return t
+	return v
+}
+
+// clean drops what PostgreSQL refuses to store and cuts s to n characters.
+func clean(s string, n int) string {
+	r := []rune(strings.ReplaceAll(strings.ToValidUTF8(s, "\ufffd"), "\x00", ""))
+	return string(r[:min(len(r), n)])
 }
 
 // jsonText compacts the spaces PostgreSQL adds to jsonb.
@@ -273,7 +302,7 @@ func (s *Store) record(ctx context.Context, sub subscription.Subscription, chang
 				idempotency_key, status, sender, subject, auto_reply, received_at, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13) RETURNING id`,
 			e.SubscriptionID, e.Trigger, e.Account, e.ObjectID, string(raw), e.Position,
-			e.IdempotencyKey, e.Status, e.Sender, e.Subject, e.AutoReply, nullTS(e.ReceivedAt), at,
+			e.IdempotencyKey, e.Status, e.Sender, e.Subject, e.AutoReply, null(e.ReceivedAt), at,
 		).Scan(&e.ID); err != nil {
 			return nil, err
 		}
@@ -363,33 +392,25 @@ func idempotencyKey(sub subscription.Subscription, object, newest string) string
 }
 
 func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return query(ctx, s.db, scanEvent, `
 		SELECT e.id, e.subscription_id, s.identity, s.slug, s.source, e.account, e.trigger_name, e.object_id,
 			e.item_ids, e.position, e.idempotency_key, e.status, e.attempts, e.last_error, e.created_at,
 			e.sender, e.subject, e.auto_reply, e.received_at, e.permanent_failures, e.next_attempt_at
 		FROM event e JOIN subscription s ON s.id = e.subscription_id WHERE `+where, args...)
-	if err != nil {
-		return nil, err
+}
+
+func scanEvent(r row) (Event, error) {
+	var e Event
+	var items []byte
+	var received, next sql.NullTime
+	if err := r.Scan(&e.ID, &e.SubscriptionID, &e.Identity, &e.Subscription, &e.Source, &e.Account, &e.Trigger,
+		&e.ObjectID, &items, &e.Position, &e.IdempotencyKey, &e.Status, &e.Attempts, &e.LastError, &e.CreatedAt,
+		&e.Sender, &e.Subject, &e.AutoReply, &received, &e.PermanentFailures, &next); err != nil {
+		return e, err
 	}
-	defer rows.Close()
-	var out []Event
-	for rows.Next() {
-		var e Event
-		var items []byte
-		var received, next sql.NullTime
-		if err := rows.Scan(&e.ID, &e.SubscriptionID, &e.Identity, &e.Subscription, &e.Source, &e.Account, &e.Trigger,
-			&e.ObjectID, &items, &e.Position, &e.IdempotencyKey, &e.Status, &e.Attempts, &e.LastError, &e.CreatedAt,
-			&e.Sender, &e.Subject, &e.AutoReply, &received, &e.PermanentFailures, &next); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(items, &e.ItemIDs); err != nil {
-			return nil, err
-		}
-		e.NextAttemptAt = next.Time
-		e.ReceivedAt = received.Time
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	e.NextAttemptAt, e.ReceivedAt = next.Time, received.Time
+	err := json.Unmarshal(items, &e.ItemIDs)
+	return e, err
 }
 
 func (s *Store) Events(ctx context.Context, subscriptionID int64) ([]Event, error) {
@@ -454,10 +475,6 @@ func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
 const permanentFailureLimit = 3
 
 func (s *Store) MarkFailed(ctx context.Context, e Event, cause error, permanent bool, now time.Time) error {
-	msg := cause.Error()
-	if r := []rune(msg); len(r) > 500 {
-		msg = string(r[:500])
-	}
 	if permanent {
 		e.PermanentFailures++
 	}
@@ -474,7 +491,7 @@ func (s *Store) MarkFailed(ctx context.Context, e Event, cause error, permanent 
 	defer tx.Rollback()
 	n, err := exec(ctx, tx, `UPDATE event SET status = $1, attempts = attempts + 1, last_error = $2,
 		permanent_failures = $3, next_attempt_at = $4, updated_at = $5
-		WHERE id = $6 AND status = $7 AND attempts = $8`, status, msg, e.PermanentFailures, nullTS(next), now, e.ID, StatusPending, e.Attempts)
+		WHERE id = $6 AND status = $7 AND attempts = $8`, status, clean(cause.Error(), 500), e.PermanentFailures, null(next), now, e.ID, StatusPending, e.Attempts)
 	if err != nil || n == 0 {
 		return err
 	}
@@ -545,13 +562,6 @@ type Notice struct {
 	At                time.Time
 }
 
-func nullID(id int64) any {
-	if id == 0 {
-		return nil
-	}
-	return id
-}
-
 // Notice records n and logs it.
 func (s *Store) Notice(ctx context.Context, n Notice) error {
 	if err := s.insertNotice(ctx, s.db, n, time.Now()); err != nil {
@@ -562,15 +572,8 @@ func (s *Store) Notice(ctx context.Context, n Notice) error {
 }
 
 func (s *Store) insertNotice(ctx context.Context, db querier, n Notice, at time.Time) error {
-	detail := cleanText(n.Detail)
-	if r := []rune(detail); len(r) > 2000 {
-		detail = string(r[:2000])
-	}
-	if at.IsZero() {
-		at = time.Now()
-	}
 	_, err := exec(ctx, db, `INSERT INTO notice (kind, subscription_id, connector_id, detail, created_at) VALUES ($1, $2, $3, $4, $5)`,
-		n.Kind, nullID(n.SubscriptionID), nullID(n.ConnectorID), detail, at)
+		n.Kind, null(n.SubscriptionID), null(n.ConnectorID), clean(n.Detail, 2000), at)
 	return err
 }
 
@@ -589,24 +592,15 @@ func (s *Store) RecentNotices(ctx context.Context, identity string, limit int) (
 }
 
 func (s *Store) notices(ctx context.Context, tail string, args ...any) ([]Notice, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return query(ctx, s.db, func(r row) (Notice, error) {
+		var n Notice
+		err := r.Scan(&n.Kind, &n.SubscriptionID, &n.ConnectorID, &n.Detail, &n.At, &n.Identity, &n.Subject)
+		return n, err
+	}, `
 		SELECT n.kind, COALESCE(n.subscription_id, 0), COALESCE(n.connector_id, 0), n.detail, n.created_at,
 			COALESCE(s.identity, c.identity), COALESCE(s.slug, c.kind || ':' || c.account)
 		FROM notice n
 		LEFT JOIN subscription s ON s.id = n.subscription_id
 		LEFT JOIN connector c ON c.id = n.connector_id
 		`+tail, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Notice
-	for rows.Next() {
-		var n Notice
-		if err := rows.Scan(&n.Kind, &n.SubscriptionID, &n.ConnectorID, &n.Detail, &n.At, &n.Identity, &n.Subject); err != nil {
-			return nil, err
-		}
-		out = append(out, n)
-	}
-	return out, rows.Err()
 }

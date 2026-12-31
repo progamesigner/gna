@@ -185,7 +185,7 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 	if !from.Before(to) {
 		return errors.New("the period is empty: --from must be before --to and before now")
 	}
-	records, err := a.db.Health(ctx, *identity, from)
+	records, err := a.db.Health(ctx, *identity, from, to)
 	if err != nil {
 		return err
 	}
@@ -204,13 +204,7 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 		if !c.lastSync.IsZero() {
 			last = c.lastSync.UTC().Format(time.RFC3339)
 		}
-		fallback := 0
-		for _, cu := range r.Catchups {
-			if !cu.RecordedAt.Before(from) && !cu.RecordedAt.After(to) {
-				fallback += cu.Items
-			}
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%d\n", c.name, c.account, c.state, last, c.covered(), len(c.gaps), c.longest().Round(time.Second), fallback)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%d\n", c.name, c.account, c.state, last, c.covered(), len(c.gaps), c.longest().Round(time.Second), r.Fallback)
 	}
 	if err := w.Flush(); err != nil {
 		return err
