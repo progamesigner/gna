@@ -187,7 +187,7 @@ func (s *Store) ConnectorToken(ctx context.Context, ref string, out any) error {
 	}
 	var sealed string
 	err = s.db.QueryRowContext(ctx, `SELECT sealed_token FROM connector WHERE kind = $1 AND account = $2`, kind, account).Scan(&sealed)
-	if errors.Is(err, sql.ErrNoRows) || sealed == "" {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && sealed == "" {
 		return ErrNotFound
 	}
 	if err != nil {

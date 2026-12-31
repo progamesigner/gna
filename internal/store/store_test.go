@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -140,6 +141,17 @@ func TestConnectorLifecycle(t *testing.T) {
 		if !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("err = %v", err)
 		}
+	}
+}
+
+func TestAFailedReadIsNotAMissingToken(t *testing.T) {
+	db := storetest.Open(t, storetest.DSN(t))
+	storetest.Subscription(t, db, "personal", "billing", "me@example.com", "Label_billing", "gmail-billing")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var grant map[string]string
+	if err := db.ConnectorToken(ctx, "google:me@example.com", &grant); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the failed read", err)
 	}
 }
 
