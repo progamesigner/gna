@@ -515,6 +515,24 @@ func TestRunnerReconcileRestartsAfterClientInitFailure(t *testing.T) {
 	}
 }
 
+// Settings that are removed while pulls fail must not date a later configuration's failure.
+func TestRemovingTheConfigForgetsItsFailure(t *testing.T) {
+	r := &pubsub.Runner{
+		NewClient: func(context.Context, pubsub.Config) (*pubsub.Client, error) { return nil, errors.New("bad key") },
+		Log:       storetest.Quiet,
+	}
+	r.Reconcile(t.Context(), &pubsub.Config{Subscription: "projects/p/subscriptions/s"})
+	for start := time.Now(); r.Health().Err == nil; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("no failure recorded")
+		}
+	}
+	r.Reconcile(t.Context(), nil)
+	if h := r.Health(); h != (pubsub.Health{}) {
+		t.Fatalf("health = %+v", h)
+	}
+}
+
 // Pub/Sub answers an idle pull late or not at all, and neither is a failure.
 func TestIdlePullIsNotAFailure(t *testing.T) {
 	for name, tc := range map[string]struct{ answers, pullWait time.Duration }{

@@ -296,24 +296,21 @@ func (a *activePull) stop() {
 func (r *Runner) Reconcile(parent context.Context, cfg *Config) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if cfg == nil {
-		if r.active != nil {
-			r.active.stop()
-			r.active = nil
-		}
-		return
-	}
-	if r.active != nil && r.active.cfg == *cfg && r.active.alive() {
-		return
-	}
 	if r.active != nil {
+		same := cfg != nil && r.active.cfg == *cfg
+		if same && r.active.alive() {
+			return
+		}
 		r.active.stop()
-		if r.active.cfg != *cfg {
+		r.active = nil
+		if !same {
 			r.healthMu.Lock()
 			r.health = Health{}
 			r.healthMu.Unlock()
 		}
-		r.active = nil
+	}
+	if cfg == nil {
+		return
 	}
 	ctx, cancel := context.WithCancel(parent)
 	ap := &activePull{cfg: *cfg, cancel: cancel, done: make(chan struct{})}
