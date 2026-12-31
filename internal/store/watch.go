@@ -258,11 +258,7 @@ func (s *Store) DeleteGmailWatches(ctx context.Context) error {
 	return err
 }
 
-// Fallback counts the new items that fallback polls of a subscription caught from from to to.
-func (s *Store) Fallback(ctx context.Context, subscriptionID int64, from, to time.Time) (int, error) {
-	return fallback(ctx, s.db, subscriptionID, from, to)
-}
-
+// fallback counts the new items that fallback polls of a subscription caught from from to to.
 func fallback(ctx context.Context, db querier, subscriptionID int64, from, to time.Time) (n int, err error) {
 	r := table.ReconcileCatchup
 	err = queryRow(ctx, db, r.SELECT(pg.COALESCE(pg.SUMi(r.Items), pg.Int(0))).

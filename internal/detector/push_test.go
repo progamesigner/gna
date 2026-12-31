@@ -56,11 +56,11 @@ func TestPushHintVersusFallbackCatchupCount(t *testing.T) {
 
 	catchupTotal := func() int {
 		t.Helper()
-		n, err := e.db.Fallback(e.ctx, e.sub.ID, time.Time{}, time.Now().Add(time.Hour))
+		got, err := e.db.Health(e.ctx, "", time.Time{}, time.Now().Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return n
+		return got[0].Fallback
 	}
 
 	// With push active, a new message arrives via Pub/Sub hint and counts as 0 fallback items.
@@ -125,9 +125,9 @@ func TestPollingOnlyModeDoesNotRecordFallbackCatchups(t *testing.T) {
 	e.tick(baseline)
 	e.gmail.Add("t1", []string{label}, time.Time{})
 	e.tick(events(1))
-	n, err := e.db.Fallback(e.ctx, e.sub.ID, time.Time{}, time.Now().Add(time.Hour))
-	if err != nil || n != 0 {
-		t.Fatalf("polling-only catchups = %d, %v", n, err)
+	got, err := e.db.Health(e.ctx, "", time.Time{}, time.Now().Add(time.Hour))
+	if err != nil || got[0].Fallback != 0 {
+		t.Fatalf("polling-only catchups = %+v, %v", got, err)
 	}
 }
 

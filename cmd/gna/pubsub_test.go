@@ -132,8 +132,8 @@ func TestEndToEndWatchRenewalExpiryWarningAndFallbackPolling(t *testing.T) {
 	}
 	personalHealth := h.health("--identity", "personal")
 	mustContain(t, personalHealth, "FALLBACK", "Watches:", "google:me@example.com", "ok")
-	if n, err := h.a.db.Fallback(ctx, h.sub.ID, time.Time{}, now.Add(time.Hour)); err != nil || n != 0 {
-		t.Fatalf("push event counted as fallback: %d, %v", n, err)
+	if got, err := h.a.db.Health(ctx, "", time.Time{}, now.Add(time.Hour)); err != nil || got[0].Fallback != 0 {
+		t.Fatalf("push event counted as fallback: %+v, %v", got, err)
 	}
 
 	// Stop push delivery: 3 test messages arrive and are caught by fallback poll.
@@ -190,8 +190,8 @@ func TestEndToEndWatchRenewalExpiryWarningAndFallbackPolling(t *testing.T) {
 	if err := s.tick(); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := h.a.db.Fallback(ctx, h.sub.ID, time.Time{}, time.Now().Add(time.Hour)); err != nil || n != 4 {
-		t.Fatalf("fallback catchup total = %d, %v, want 4", n, err)
+	if got, err := h.a.db.Health(ctx, "", time.Time{}, time.Now().Add(time.Hour)); err != nil || got[0].Fallback != 4 {
+		t.Fatalf("fallback catchup total = %+v, %v, want 4", got, err)
 	}
 
 	// Re-enable watch renewal: watch recovers to ok and clears last error.

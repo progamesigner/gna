@@ -39,9 +39,7 @@ type SubscriptionRecord struct {
 }
 
 const (
-	ManagedByCLI  = "cli"
-	ManagedByMCP  = "mcp"
-	ManagedBySync = "sync"
+	ManagedByCLI = "cli"
 )
 
 // Subscription validates the record for a source whose spec holds filterKey and

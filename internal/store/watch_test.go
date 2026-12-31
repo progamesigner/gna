@@ -138,8 +138,8 @@ func TestRecordFallbackCountsNewItemsAtomically(t *testing.T) {
 	if _, err := db.RecordFallback(ctx, stale, []store.Change{{Item: "m1", Object: "t1"}}, "1001", t0.Add(time.Minute), store.StatusShadow); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("stale err = %v", err)
 	}
-	if got, err := db.Fallback(ctx, sub.ID, t0, t0.Add(time.Hour)); err != nil || got != 0 {
-		t.Fatalf("catchups after rollback = %d, %v", got, err)
+	if got, err := db.Health(ctx, "", t0, t0.Add(time.Hour)); err != nil || got[0].Fallback != 0 {
+		t.Fatalf("catchups after rollback = %+v, %v", got, err)
 	}
 
 	// Two items in one thread + one item in another = 3 newly recorded items.
