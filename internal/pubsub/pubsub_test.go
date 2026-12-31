@@ -63,9 +63,9 @@ func TestDecodeNotification(t *testing.T) {
 		{`{"emailAddress":"ME@Example.COM","historyId":12345}`, "me@example.com"},
 		{`{"emailAddress":"me@example.com","historyId":"67890"}`, "me@example.com"},
 	} {
-		n, err := pubsub.DecodeNotification(encode(tc.payload))
-		if err != nil || n.EmailAddress != tc.email {
-			t.Fatalf("%s -> %+v, %v", tc.payload, n, err)
+		email, err := pubsub.DecodeNotification(encode(tc.payload))
+		if err != nil || email != tc.email {
+			t.Fatalf("%s -> %s, %v", tc.payload, email, err)
 		}
 	}
 	for _, bad := range []string{"!!!", encode("not-json"), encode(`{"historyId":1}`)} {

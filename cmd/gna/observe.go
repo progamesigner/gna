@@ -83,11 +83,11 @@ func (a *app) status(ctx context.Context, out io.Writer) error {
 
 func (a *app) writeWatches(out io.Writer, watches []store.GmailWatch, includeIdentity bool) error {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	identity := ""
 	if includeIdentity {
-		fmt.Fprintln(w, "CONNECTOR\tIDENTITY\tSTATE\tEXPIRES\tRENEWED\tLAST ERROR")
-	} else {
-		fmt.Fprintln(w, "CONNECTOR\tSTATE\tEXPIRES\tRENEWED\tLAST ERROR")
+		identity = "\tIDENTITY"
 	}
+	fmt.Fprintf(w, "CONNECTOR%s\tSTATE\tEXPIRES\tRENEWED\tLAST ERROR\n", identity)
 	now := a.clock()
 	for _, gw := range watches {
 		exp, ren := "-", "-"
@@ -98,10 +98,9 @@ func (a *app) writeWatches(out io.Writer, watches []store.GmailWatch, includeIde
 			ren = gw.RenewedAt.UTC().Format(time.RFC3339)
 		}
 		if includeIdentity {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", gw.Ref(), gw.Identity, gw.State(now, gmail.WatchWarnBefore), exp, ren, oneLine(gw.LastError))
-		} else {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", gw.Ref(), gw.State(now, gmail.WatchWarnBefore), exp, ren, oneLine(gw.LastError))
+			identity = "\t" + gw.Identity
 		}
+		fmt.Fprintf(w, "%s%s\t%s\t%s\t%s\t%s\n", gw.Ref(), identity, gw.State(now, gmail.WatchWarnBefore), exp, ren, oneLine(gw.LastError))
 	}
 	return w.Flush()
 }

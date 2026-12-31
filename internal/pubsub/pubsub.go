@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -99,31 +100,26 @@ func ServiceAccountEmail(c Config) string {
 	return meta.ClientEmail
 }
 
-// Notification is the decoded payload Gmail publishes to Cloud Pub/Sub.
-type Notification struct {
-	EmailAddress string
-}
-
-// DecodeNotification decodes a base64-encoded Gmail Pub/Sub message payload.
-func DecodeNotification(encoded string) (Notification, error) {
+// DecodeNotification returns the account that a base64-encoded Gmail Pub/Sub message is about.
+func DecodeNotification(encoded string) (string, error) {
 	raw, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		raw, err = base64.RawStdEncoding.DecodeString(encoded)
 		if err != nil {
-			return Notification{}, errors.New("invalid base64 payload")
+			return "", errors.New("invalid base64 payload")
 		}
 	}
 	var body struct {
 		EmailAddress string `json:"emailAddress"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return Notification{}, errors.New("invalid JSON payload")
+		return "", errors.New("invalid JSON payload")
 	}
 	email := strings.ToLower(strings.TrimSpace(body.EmailAddress))
 	if email == "" {
-		return Notification{}, errors.New("missing emailAddress")
+		return "", errors.New("missing emailAddress")
 	}
-	return Notification{EmailAddress: email}, nil
+	return email, nil
 }
 
 // defaultPullWait is longer than Pub/Sub is expected to hold a pull with no messages.
@@ -410,7 +406,6 @@ func (r *Runner) PullOnce(ctx context.Context, client *Client, subscription stri
 		return 0, nil
 	}
 	var ackIDs []string
-	seen := map[string]bool{}
 	var accounts []string
 	for _, rm := range msgs {
 		if rm.AckId != "" {
@@ -420,14 +415,13 @@ func (r *Runner) PullOnce(ctx context.Context, client *Client, subscription stri
 			r.Log.Warn("ignoring pubsub message without body")
 			continue
 		}
-		n, err := DecodeNotification(rm.Message.Data)
+		email, err := DecodeNotification(rm.Message.Data)
 		if err != nil {
 			r.Log.Warn("ignoring malformed pubsub message", "message_id", rm.Message.MessageId, "error", err)
 			continue
 		}
-		if !seen[n.EmailAddress] {
-			seen[n.EmailAddress] = true
-			accounts = append(accounts, n.EmailAddress)
+		if !slices.Contains(accounts, email) {
+			accounts = append(accounts, email)
 		}
 	}
 	hinted := 0

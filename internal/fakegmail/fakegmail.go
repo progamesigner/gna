@@ -75,7 +75,6 @@ type Server struct {
 	failures        []failure
 	tokensIssued    int
 	expiredTokens   map[string]bool
-	watchTTL        time.Duration
 	watchExpiration time.Time
 	watchStatus     int
 	watchCalls      []WatchCall
@@ -97,7 +96,6 @@ func New(t testing.TB) *Server {
 		messages:      map[string]*message{},
 		pageSize:      2,
 		expiredTokens: map[string]bool{},
-		watchTTL:      7 * 24 * time.Hour,
 	}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.Close)
@@ -180,14 +178,6 @@ func (s *Server) OnChange(fn func(email string, historyID int64)) {
 func (s *Server) PausePush(paused bool) {
 	s.mu.Lock()
 	s.pushPaused = paused
-	s.mu.Unlock()
-}
-
-// SetWatchTTL sets the lifetime returned by users.watch (default 7 days).
-func (s *Server) SetWatchTTL(d time.Duration) {
-	s.mu.Lock()
-	s.watchTTL = d
-	s.watchExpiration = time.Time{}
 	s.mu.Unlock()
 }
 
@@ -373,7 +363,7 @@ func (s *Server) watch(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	exp := s.watchExpiration
 	if exp.IsZero() {
-		exp = now.Add(s.watchTTL)
+		exp = now.Add(7 * 24 * time.Hour)
 	}
 	s.watchCalls = append(s.watchCalls, WatchCall{
 		TopicName:           req.TopicName,
