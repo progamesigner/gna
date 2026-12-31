@@ -160,7 +160,7 @@ func TestAFailingResyncIsAnExpiredCursor(t *testing.T) {
 	}
 	h.gmail.ExpireHistory()
 	id := h.gmail.Add("t", []string{"Label_billing"}, time.Time{})
-	h.gmail.FailMessage(id, 400)
+	h.gmail.FailMessage(id, 403)
 	if err := s.tick(); err == nil {
 		t.Fatal("resync did not fail")
 	}

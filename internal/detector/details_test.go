@@ -12,6 +12,7 @@ import (
 
 	"github.com/progamesigner/gna/internal/huginn"
 	"github.com/progamesigner/gna/internal/store"
+	"github.com/progamesigner/gna/internal/storetest"
 )
 
 func from(sender, subject string, more ...string) [][2]string {
@@ -109,6 +110,55 @@ func TestAResyncedEventCarriesDetails(t *testing.T) {
 	e.tick(events(1))
 	if got := e.events()[0]; got.Sender != "ann@example.com" || got.Subject != "Hi" || got.ReceivedAt.IsZero() {
 		t.Fatalf("event = %+v", got)
+	}
+}
+
+// One unreadable message must not hold up a resync, but an outage of Gmail must.
+func TestAResyncSkipsOnlySingleUnreadableMessages(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		statuses       []int // of each new message's read, oldest first; 0 is readable
+		overdue, stuck bool
+	}{
+		{"refused", []int{0, 400, 0}, false, false},
+		{"only one, refused", []int{404}, false, false},
+		{"failing, overdue", []int{0, 500, 0}, true, false},
+		{"failing, not overdue", []int{0, 500, 0}, false, true},
+		{"all failing", []int{500, 500}, true, true},
+		{"none read, one refused", []int{404, 500, 500, 500}, true, true},
+		{"too many failing", []int{0, 500, 500, 500, 500}, true, true},
+		{"no access", []int{0, 401, 0}, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.tick(baseline)
+			if c.overdue {
+				storetest.Backdate(t, e.dsn, e.sub.ID, time.Now().Add(-time.Hour))
+			}
+			e.gmail.ExpireHistory()
+			var ids []string
+			for i, status := range c.statuses {
+				id := e.gmail.Add("thread-"+strconv.Itoa(i), []string{label}, time.Time{})
+				e.gmail.SetHeaders(id, from("ann@example.com", "Hi")...)
+				e.gmail.FailMessage(id, status)
+				ids = append(ids, id)
+			}
+			if c.stuck {
+				if _, err := e.d.Tick(e.ctx, e.sub); err == nil || len(e.events()) != 0 {
+					t.Fatalf("err = %v, events = %+v", err, e.events())
+				}
+				for i := range c.statuses {
+					c.statuses[i] = 0
+					e.gmail.FailMessage(ids[i], 0)
+				}
+			}
+			e.tick(events(len(ids)))
+			for i, got := range e.events() {
+				if got.ItemIDs[0] != ids[i] || got.ObjectID != "thread-"+strconv.Itoa(i) || (got.Sender == "") != (c.statuses[i] != 0) {
+					t.Fatalf("event %d = %+v", i, got)
+				}
+			}
+		})
 	}
 }
 

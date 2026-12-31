@@ -85,13 +85,18 @@ func (s *Source) describe(ctx context.Context, c *Client, sub subscription.Subsc
 		case err == nil:
 			found[i].Details = details(m)
 		case refused(err):
-		case ctx.Err() == nil && transient(err) && s.Store.Overdue(cursor.SyncedAt, time.Now()):
+		case s.late(ctx, cursor, err):
 			unanswered++
 		default:
 			return nil, err
 		}
 	}
 	return found, nil
+}
+
+// late says whether Gmail failed to answer for a message for too long to keep waiting.
+func (s *Source) late(ctx context.Context, cursor *store.Cursor, err error) bool {
+	return ctx.Err() == nil && transient(err) && s.Store.Overdue(cursor.SyncedAt, time.Now())
 }
 
 // transient says whether Gmail may answer the same request later.
@@ -130,7 +135,8 @@ func changes(records []*api.History, label string) []store.Change {
 
 // The cursor fell out of Gmail's history window. Take a fresh historyId first, then
 // list the label newest first and keep unreported messages that arrived after the last
-// good sync minus the skew. Older mail is never reported.
+// good sync minus the skew. A message that cannot be read is reported without its details,
+// like in describe, but failing reads fail the resync when none succeeds or too many fail.
 func (s *Source) resync(ctx context.Context, c *Client, sub subscription.Subscription, cursor *store.Cursor) (source.Result, error) {
 	notices := []store.Notice{{Kind: store.NoticeCursorExpired, SubscriptionID: sub.ID,
 		Detail: fmt.Sprintf("history %s expired; resynced", cursor.Position)}}
@@ -146,6 +152,8 @@ func (s *Source) resync(ctx context.Context, c *Client, sub subscription.Subscri
 	oldest := since.Add(-s.ResyncSkew).UnixMilli()
 	var found []store.Change
 	token, complete := "", false
+	read, unanswered := false, 0
+	var failure error
 scan:
 	for range max(s.MaxResyncPages, 1) {
 		msgs, next, err := c.Messages(ctx, sub.Filter, token)
@@ -166,8 +174,16 @@ scan:
 			}
 			meta, err := c.Message(ctx, m.Id)
 			if err != nil {
-				return source.Result{}, err
+				if !refused(err) {
+					if unanswered++; unanswered > maxUnanswered || !s.late(ctx, cursor, err) {
+						return source.Result{}, err
+					}
+					failure = err
+				}
+				found = append(found, store.Change{Item: m.Id, Object: m.ThreadId})
+				continue
 			}
+			read = true
 			if meta.InternalDate == 0 {
 				return source.Result{}, fmt.Errorf("message %s: missing internalDate", m.Id)
 			}
@@ -182,6 +198,9 @@ scan:
 			break
 		}
 		token = next
+	}
+	if failure != nil && !read {
+		return source.Result{}, failure
 	}
 	loss := store.Loss{Cause: store.CauseCursorExpired, Recovered: store.RecoveredNewMail}
 	if store.ClockWentBack(cursor.SyncedAt, now) {

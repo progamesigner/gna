@@ -42,7 +42,10 @@ by default, so it needs no restart after any command on this page.
 
 The first poll of a subscription is its baseline. Gná stores the mailbox's
 current history position as the subscription's cursor and reports nothing.
-Mail that already has the label is never reported.
+Mail that already has the label is not reported. The one exception is a
+[resync](#when-gmail-no-longer-has-the-history): it can report mail that is up
+to `resync_skew` older than the last successful poll, even from before the
+baseline.
 
 After that, each poll asks Gmail what changed since the cursor and keeps two
 kinds of change: a message added with the label, and the label added to an
@@ -187,10 +190,12 @@ resync. If the clock of the machine was set back since the last successful poll,
 Gná starts from the present time instead, and mail from before that can be
 missing. `gna health` then shows `may be missing`.
 
-A resync that fails is tried again. It leaves an error in the log of `serve`
-and no notice, and `gna status` keeps showing the old time under `SYNCED`. If a
-single message in it cannot be read, the resync keeps failing, because Gná
-needs that message's date. [`gna health`](health.md) shows both cases. If
+A message that Gmail refuses to return, or still does not return once the last
+successful poll is too old, is reported without its details, as
+[above](#sender-subject-and-automatic-replies). Gná cannot see its date, so it
+can be older than the gap. Any number of messages can be refused this way. But
+if more than three get no answer, or one gets none and no other could be read,
+the resync fails and is tried again, as it does without access. If
 `serve` stops between steps 2 and 3, the notices are lost, but no events are.
 
 ## Check before you rely on it
