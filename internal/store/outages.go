@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"time"
 
@@ -51,6 +52,7 @@ const (
 type Outage struct {
 	ID        int64
 	StartedAt time.Time
+	CreatedAt time.Time
 	// EndedAt is zero while the outage lasts.
 	EndedAt time.Time
 	// Causes are in the order they were seen; the first began it.
@@ -155,7 +157,7 @@ func (s *Store) Outages(ctx context.Context, subscriptionID int64, from, to time
 
 func outages(ctx context.Context, db querier, subscriptionID int64, where pg.BoolExpression) ([]Outage, error) {
 	o := table.SyncOutage
-	return query(ctx, db, scanOutage, o.SELECT(o.ID, o.StartedAt, o.EndedAt, o.Causes, o.Detail,
+	return query(ctx, db, scanOutage, o.SELECT(o.ID, o.StartedAt, o.CreatedAt, o.EndedAt, o.Causes, o.Detail,
 		pg.COALESCE(o.Recovered, pg.String("")), o.RecoveredItems).
 		WHERE(o.SubscriptionID.EQ(pg.Int64(subscriptionID)).AND(where)).ORDER_BY(o.StartedAt, o.ID))
 }
@@ -164,7 +166,7 @@ func scanOutage(r row) (Outage, error) {
 	var o Outage
 	var ended sql.NullTime
 	var causes []byte
-	if err := r.Scan(&o.ID, &o.StartedAt, &ended, &causes, &o.Detail, &o.Recovered, &o.RecoveredItems); err != nil {
+	if err := r.Scan(&o.ID, &o.StartedAt, &o.CreatedAt, &ended, &causes, &o.Detail, &o.Recovered, &o.RecoveredItems); err != nil {
 		return o, err
 	}
 	o.EndedAt = ended.Time
@@ -208,7 +210,8 @@ func (o *Outage) addCause(cause string) {
 // Stall records that an active subscription has no successful poll at now, because of
 // cause. It opens an outage once the last success is too long ago, and adds a new cause
 // or error to one already open. CauseNoPoll only opens one: it says nothing new later.
-func (s *Store) Stall(ctx context.Context, subscriptionID int64, cause, detail string, now time.Time) error {
+// With notify, an outage leaves one notice, but not right after downtime.
+func (s *Store) Stall(ctx context.Context, subscriptionID int64, cause, detail string, notify bool, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -237,7 +240,8 @@ func (s *Store) Stall(ctx context.Context, subscriptionID int64, cause, detail s
 			return nil
 		}
 		open = unnoticed(last, now)
-	} else if !open.StartedAt.After(now) && (cause == CauseNoPoll || slices.Contains(open.Causes, cause) && open.Detail == detail) {
+	} else if notify = notify && s.Overdue(open.CreatedAt, now); !notify && !open.StartedAt.After(now) &&
+		(cause == CauseNoPoll || slices.Contains(open.Causes, cause) && open.Detail == detail) {
 		return nil
 	}
 	if cause != CauseNoPoll || len(open.Causes) == 0 {
@@ -247,7 +251,12 @@ func (s *Store) Stall(ctx context.Context, subscriptionID int64, cause, detail s
 	if err := s.saveOutage(ctx, tx, subscriptionID, *open, now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if !notify {
+		return tx.Commit()
+	}
+	since := fmt.Sprintf("no successful poll since %s; ", open.StartedAt.UTC().Format(time.RFC3339)) // tells outages apart
+	return s.commitNoticeOnce(ctx, tx, Notice{Kind: NoticeSubscriptionPaused, SubscriptionID: subscriptionID,
+		Detail: since + "Gná keeps trying, see gna health: " + detail}, table.Notice.Detail.LIKE(pg.String(since+"%")), now)
 }
 
 // endOutage ends the open outage, or records the gap since prev that nothing noticed. A

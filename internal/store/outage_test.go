@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"errors"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -41,7 +42,7 @@ func TestAnOutageIsOneRecordUntilTheNextSync(t *testing.T) {
 	sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
 	stall := func(minute int, cause, detail string) {
 		t.Helper()
-		if err := db.Stall(ctx, sub.ID, cause, detail, at(minute)); err != nil {
+		if err := db.Stall(ctx, sub.ID, cause, detail, true, at(minute)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -54,6 +55,9 @@ func TestAnOutageIsOneRecordUntilTheNextSync(t *testing.T) {
 	}
 	stall(11, store.CauseReadFailed, "HTTP 500")
 	stall(12, store.CauseReadFailed, "HTTP 503")
+	if ns, err := db.Notices(ctx); err != nil || len(ns) != 1 || ns[0].Subject != "billing" || !strings.Contains(ns[0].Detail, "HTTP 500") {
+		t.Fatalf("notices = %+v, %v", ns, err)
+	}
 	_ = db.Close()
 	db = storetest.Open(t, dsn) // a restart in the middle
 	stall(60, store.CauseNoPoll, "")
@@ -73,6 +77,84 @@ func TestAnOutageIsOneRecordUntilTheNextSync(t *testing.T) {
 		t.Fatalf("outages = %+v", got)
 	}
 	wantOutage(t, got[0], at(0), at(70), store.CauseReadFailed, store.CauseAccessRevoked)
+}
+
+// After downtime one failed poll is no news; failing for as long as an outage takes is.
+func TestAFailureAfterDowntimeLeavesANoticeOnlyWhenItLasts(t *testing.T) {
+	t.Parallel()
+	dsn := storetest.DSN(t)
+	db := storetest.Open(t, dsn)
+	ctx := t.Context()
+	sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+	if err := db.PutCursor(ctx, sub, "1", at(0)); err != nil {
+		t.Fatal(err)
+	}
+	stall := func(minute int, cause string) error {
+		return db.Stall(ctx, sub.ID, cause, "HTTP 500", cause != store.CauseNoPoll, at(minute))
+	}
+	want := func(notices int, causes ...string) {
+		t.Helper()
+		if ns, err := db.Notices(ctx); err != nil || len(ns) != notices {
+			t.Fatalf("notices = %+v, %v; want %d", ns, err, notices)
+		}
+		wantOutage(t, outages(t, db, sub.ID)[0], at(0), time.Time{}, causes...)
+	}
+	if err := errors.Join(stall(120, store.CauseNoPoll), stall(121, store.CauseReadFailed)); err != nil {
+		t.Fatal(err)
+	}
+	want(0, store.CauseNoPoll, store.CauseReadFailed)
+	restore := blockNoticeInserts(t, dsn)
+	if stall(131, store.CauseReadFailed) == nil {
+		t.Fatal("expected notice failure")
+	}
+	restore()
+	want(0, store.CauseNoPoll, store.CauseReadFailed)
+	if err := errors.Join(stall(132, store.CauseReadFailed), stall(133, store.CauseCursorExpired)); err != nil {
+		t.Fatal(err)
+	}
+	want(1, store.CauseNoPoll, store.CauseReadFailed, store.CauseCursorExpired)
+}
+
+// A cause that a pause or an older version recorded without a notice does not count as told.
+func TestAnOutageTellsOnceWhateverItsCauses(t *testing.T) {
+	t.Parallel()
+	db := storetest.Open(t, storetest.DSN(t))
+	ctx := t.Context()
+	sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+	if err := db.PutCursor(ctx, sub, "1", at(0)); err != nil {
+		t.Fatal(err)
+	}
+	for i, s := range []struct {
+		minute  int
+		cause   string
+		notify  bool
+		notices int
+	}{
+		{11, store.CauseAccessRevoked, false, 0},
+		{120, store.CauseAccessRevoked, true, 1},
+		{121, store.CauseAccessRevoked, true, 1},
+		{140, store.CauseReadFailed, true, 1},
+	} {
+		if err := db.Stall(ctx, sub.ID, s.cause, "HTTP 401", s.notify, at(s.minute)); err != nil {
+			t.Fatal(err)
+		}
+		if ns, err := db.Notices(ctx); err != nil || len(ns) != s.notices {
+			t.Fatalf("step %d: notices = %+v, %v; want %d", i, ns, err, s.notices)
+		}
+	}
+
+	// The next outage is news even if the sync before it is dated earlier than the last notice.
+	if _, err := db.Record(ctx, sub, nil, "2", at(119), store.StatusShadow); err != nil {
+		t.Fatal(err)
+	}
+	for _, minute := range []int{141, 240} {
+		if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "HTTP 503", true, at(minute)); err != nil {
+			t.Fatal(err)
+		}
+		if ns, err := db.Notices(ctx); err != nil || len(ns) != 2 {
+			t.Fatalf("minute %d: notices = %+v, %v; want 2", minute, ns, err)
+		}
+	}
 }
 
 // Nothing ran to notice the gap, so the sync that ends it records it.
@@ -127,7 +209,7 @@ func TestShortGapsThatLoseTheCursorAreRecorded(t *testing.T) {
 		t.Fatal(err)
 	}
 	change(func(r *store.SubscriptionRecord) { r.Status = subscription.StatusDisabled })
-	if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "", now.Add(time.Hour)); err != nil {
+	if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "", true, now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	s = change(func(r *store.SubscriptionRecord) { r.Status = subscription.StatusActive })
@@ -151,7 +233,7 @@ func TestArchivingEndsAnOpenOutage(t *testing.T) {
 	if err := db.PutCursor(ctx, sub, "1", at(0)); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "", at(20)); err != nil {
+	if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "", true, at(20)); err != nil {
 		t.Fatal(err)
 	}
 	r, err := db.SubscriptionByID(ctx, sub.ID)
@@ -174,7 +256,7 @@ func TestAFirstSyncThatNeverComesIsAnOutage(t *testing.T) {
 	sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
 	now := time.Now()
 	for _, d := range []time.Duration{time.Minute, 11 * time.Minute, 12 * time.Minute} {
-		if err := db.Stall(t.Context(), sub.ID, store.CausePaused, "no connector", now.Add(d)); err != nil {
+		if err := db.Stall(t.Context(), sub.ID, store.CausePaused, "no connector", true, now.Add(d)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -201,7 +283,7 @@ func TestOutagesCoverEveryLongGapOnce(t *testing.T) {
 			var err error
 			switch r.IntN(4) {
 			case 0, 1:
-				err = db.Stall(ctx, sub.ID, []string{store.CauseReadFailed, store.CauseNoPoll, store.CausePaused}[r.IntN(3)], "x", now)
+				err = db.Stall(ctx, sub.ID, []string{store.CauseReadFailed, store.CauseNoPoll, store.CausePaused}[r.IntN(3)], "x", true, now)
 				if len(syncs) == 0 {
 					continue
 				}
@@ -249,7 +331,7 @@ func TestStallAndSyncTogetherLeaveOneClosedOutage(t *testing.T) {
 		var wg sync.WaitGroup
 		errs := make(chan error, 5)
 		for range 4 {
-			wg.Go(func() { errs <- db.Stall(ctx, sub.ID, store.CauseReadFailed, "x", at(i*20)) })
+			wg.Go(func() { errs <- db.Stall(ctx, sub.ID, store.CauseReadFailed, "x", true, at(i*20)) })
 		}
 		wg.Go(func() {
 			_, err := db.Record(ctx, sub, nil, "1", at(i*20), store.StatusShadow)

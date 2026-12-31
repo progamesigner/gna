@@ -293,6 +293,6 @@ subscriptions keep running, and `serve` tries again at the next reload.
 
 A poll that fails for another reason, such as an error from Gmail, is retried
 after `backoff_base`, doubling up to `backoff_max`. The cursor stays
-where it was. These failures appear in the log of `serve` and not in
-`gna notices`. If they last, `gna health` shows them as an
-[outage](health.md).
+where it was. These failures appear in the log of `serve`. If they last until
+they count as an [outage](health.md), Gná also writes one `subscription_paused`
+notice with the error, although it keeps trying.

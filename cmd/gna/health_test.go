@@ -213,6 +213,9 @@ func TestRepeatedReadFailuresAreOneOutage(t *testing.T) {
 	if o := h.outage(true, store.CauseReadFailed); !strings.Contains(o.Detail, "HTTP 400") {
 		t.Fatalf("outage = %+v", o)
 	}
+	if ns, err := h.a.db.Notices(t.Context()); err != nil || len(ns) != 1 || !strings.Contains(ns[0].Detail, "HTTP 400") {
+		t.Fatalf("notices = %+v, %v", ns, err)
+	}
 }
 
 func TestABriefFailureIsNoOutage(t *testing.T) {

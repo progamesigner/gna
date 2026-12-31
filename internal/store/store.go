@@ -646,6 +646,26 @@ func (s *Store) insertNotice(ctx context.Context, db querier, n Notice, at time.
 	return err
 }
 
+// commitNoticeOnce commits tx, with n unless told matches a notice of the same subscription.
+func (s *Store) commitNoticeOnce(ctx context.Context, tx *sql.Tx, n Notice, told pg.BoolExpression, at time.Time) error {
+	var known int
+	t := table.Notice
+	if err := queryRow(ctx, tx, t.SELECT(pg.COUNT(pg.STAR)).WHERE(t.SubscriptionID.EQ(pg.Int64(n.SubscriptionID)).AND(told))).Scan(&known); err != nil {
+		return err
+	}
+	if known > 0 {
+		return tx.Commit()
+	}
+	if err := s.insertNotice(ctx, tx, n, at); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.logNotice(n)
+	return nil
+}
+
 func (s *Store) logNotice(n Notice) {
 	s.log.Warn("notice", "kind", n.Kind, "subscription_id", n.SubscriptionID, "connector_id", n.ConnectorID, "detail", n.Detail)
 }

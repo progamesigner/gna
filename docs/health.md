@@ -28,8 +28,9 @@ stopped. It shows active and disabled subscriptions, not archived ones. It
 does not judge the period. A period without any gap shows `100.00%`, and any
 gap at all makes it less. Time in two gaps at once counts once.
 
-Gná only records outages. It sends no message about them, and they do not
-appear in `gna notices`.
+Gná sends no message about outages. One in which polls fail also leaves a
+[notice](subscriptions.md#paused-subscriptions) in `gna notices`. One in which
+`serve` was only stopped does not.
 
 ## What counts as an outage
 

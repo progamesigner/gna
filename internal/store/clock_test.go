@@ -67,7 +67,7 @@ func TestAClockThatWentBackDoesNotHideAnOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, minute := range []int{0, 1, 2} {
-		if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "HTTP 500", at(minute)); err != nil {
+		if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "HTTP 500", true, at(minute)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -76,7 +76,7 @@ func TestAClockThatWentBackDoesNotHideAnOutage(t *testing.T) {
 		t.Fatalf("outages = %+v", got)
 	}
 	// A second step back moves the start with it, so the outage stays in the past.
-	if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "HTTP 500", at(-60)); err != nil {
+	if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "HTTP 500", true, at(-60)); err != nil {
 		t.Fatal(err)
 	}
 	if got = outages(t, db, sub.ID); len(got) != 1 || got[0].StartedAt.After(at(-60)) {
@@ -106,7 +106,7 @@ func TestOutagesSurviveAnyClock(t *testing.T) {
 			}
 			now = now.Add(step)
 			if r.IntN(3) == 0 {
-				if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "x", now); err != nil {
+				if err := db.Stall(ctx, sub.ID, store.CauseReadFailed, "x", true, now); err != nil {
 					t.Fatalf("seed %d: %v", seed, err)
 				}
 			} else {

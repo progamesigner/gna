@@ -211,8 +211,8 @@ func (m *Manager) Plan(ctx context.Context) (Plan, error) {
 // before this process could poll it.
 func (m *Manager) recordStalls(ctx context.Context, p Plan) {
 	now := time.Now()
-	stall := func(key string, id int64, cause, detail string) {
-		if err := m.Store.Stall(ctx, id, cause, detail, now); err != nil {
+	stall := func(key string, id int64, cause, detail string, notify bool) {
+		if err := m.Store.Stall(ctx, id, cause, detail, notify, now); err != nil {
 			m.Log.Error("cannot record outage", "subscription", key, "cause", cause, "error", err)
 		}
 	}
@@ -228,17 +228,17 @@ func (m *Manager) recordStalls(ctx context.Context, p Plan) {
 			failure = w.Failure()
 		}
 		if failure == nil {
-			stall(key, p.wanted[key].ID, store.CauseNoPoll, "")
+			stall(key, p.wanted[key].ID, store.CauseNoPoll, "", false)
 		} else {
-			stall(key, p.wanted[key].ID, why(failure, store.CauseReadFailed), failure.Error())
+			stall(key, p.wanted[key].ID, why(failure, store.CauseReadFailed), failure.Error(), true)
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(p.stopped)) {
 		id, err := p.paused[key].SubscriptionID, p.stopped[key]
 		if !m.watching {
-			stall(key, id, store.CauseNoPoll, "")
+			stall(key, id, store.CauseNoPoll, "", false)
 		}
-		stall(key, id, why(err, store.CausePaused), err.Error())
+		stall(key, id, why(err, store.CausePaused), err.Error(), false) // its pause left a notice
 	}
 	m.watching = true
 }
