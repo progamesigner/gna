@@ -68,10 +68,11 @@ dbmate stops with `SSL is not enabled on the server`, although `gna` connects.
 `gna` itself never changes the tables. `gna serve` stops with an error at the
 start when it cannot reach the database or the tables are missing.
 
-### Upgrade from 0.3.0
+### Upgrade from the trial version
 
-Upgrade 0.2.0 or older to 0.3.0 first, as described below, and
-[back up the database](#back-up-and-restore).
+This is for a database that commit `267654a` has already used. The tables of
+release 0.2.0 and older are different and cannot be upgraded this way.
+[Back up the database](#back-up-and-restore) first.
 
 1. Write `gna.yaml` and move the `GNA_POLL_INTERVAL`, `GNA_RELOAD_INTERVAL`,
    `GNA_RESYNC_SKEW`, `GNA_BACKOFF_BASE` and `GNA_BACKOFF_MAX` you set into it.
@@ -85,48 +86,9 @@ Upgrade 0.2.0 or older to 0.3.0 first, as described below, and
 3. Run dbmate as above, then start the new version. Check it with
    `gna subscription check` and `gna health`.
 
-The tables stay the same, so 0.3.0 keeps working during the upgrade, and you
-can go back to it on the same database with its old variables. Leave the table
-`schema_migration` in place, because 0.3.0 reads it.
-
-Do not restore that backup to go back from 0.1.1 to 0.1.0. Since 0.1.1 the
-event keys contain the subscription's id, so 0.1.0 would report the mail since
-the backup again under its old keys, and Huginn would start a second run for
-it. Stop `serve` and start 0.1.0 on the same database instead. Both versions
-use the same tables.
-
-### Upgrade to 0.3.0
-
-[Back up the database](#back-up-and-restore) first. You can do this while Gná
-runs. Then start version 0.3.0. The first command applies migrations 3
-through 5 to a 0.2.0 database. Version 0.1.2 and earlier can upgrade directly,
-but read [Upgrade to 0.2.0](#upgrade-to-020) too.
-
-During a rolling update, running 0.2.0 processes can still read and write but
-ignore delivery delays. Finish replacing them before relying on backoff. A new
-0.2.0 process refuses schema version 5. Check the new version with
-`gna subscription check` and `gna health`.
-
-Cursors, events and event keys stay as they are, so the upgrade does not
-report old mail again. Gná keeps polling only until you configure
-[Gmail Pub/Sub](subscriptions.md#push-notifications-gmail-watch-and-pubsub).
-
-To go back to 0.2.0, restore the backup. If you configured Pub/Sub, Gmail
-still publishes to the topic until its `watch` expires, and 0.2.0 does not
-read it.
-
-### Upgrade to 0.2.0
-
-Stop `gna serve` and [back up the database](#back-up-and-restore) before you
-start version 0.2.0. The first command that opens the database changes its
-tables. After that, version 0.1.2 and earlier stop with `database schema is
-version 2, newer than this gna knows (1)`, and restoring the backup is the only
-way back.
-
-Cursors, events and event keys stay as they are, so the upgrade does not
-report old mail again. [`gna health`](health.md) knows nothing from before the
-last successful poll of the old version. If `serve` was stopped for longer
-than the outage threshold, the upgrade itself shows up as an outage.
+The tables stay the same, so the trial version keeps working during the
+upgrade, and you can go back to it on the same database with its old variables.
+Leave the table `schema_migration` in place, because the trial version reads it.
 
 ### Back up and restore
 
@@ -149,9 +111,9 @@ pg_restore --no-owner --role=ROLE --dbname=gna gna-before-upgrade.dump
 Whatever Gná recorded after the backup is lost, including events, outages and
 changes to accounts, subscriptions and sinks. The older version then reads the
 mail since the backup again. In Shadow mode it only records that mail again.
-With a sink it sends those events a second time. Versions 0.1.1 to 0.3.0 use
-the same key format, so Huginn recognizes the events whose newest message is
-the same.
+With a sink it sends those events a second time. The trial version uses the
+same key format, so Huginn recognizes the events whose newest message is the
+same.
 
 ## Binaries
 
