@@ -109,12 +109,18 @@ func (m *Manager) Reload(ctx context.Context) []string {
 		return keys
 	}
 	// Report each pause once, until it changes or goes away.
+	told := map[string]store.Notice{}
 	for _, key := range slices.Sorted(maps.Keys(p.paused)) {
-		if m.paused[key] != p.paused[key] {
-			m.notice(ctx, p.paused[key])
+		n := p.paused[key]
+		if m.paused[key] != n {
+			if err := m.Store.Notice(ctx, n); err != nil {
+				m.Log.Error("cannot record notice", "kind", n.Kind, "subscription_id", n.SubscriptionID, "error", err)
+				continue
+			}
 		}
+		told[key] = n
 	}
-	m.paused = p.paused
+	m.paused = told
 	m.recordStalls(ctx, p)
 
 	for key, w := range m.running {
@@ -241,10 +247,4 @@ func (m *Manager) recordStalls(ctx context.Context, p Plan) {
 		stall(key, id, why(err, store.CausePaused), err.Error(), false) // its pause left a notice
 	}
 	m.watching = true
-}
-
-func (m *Manager) notice(ctx context.Context, n store.Notice) {
-	if err := m.Store.Notice(ctx, n); err != nil {
-		m.Log.Error("cannot record notice", "kind", n.Kind, "subscription_id", n.SubscriptionID, "error", err)
-	}
 }

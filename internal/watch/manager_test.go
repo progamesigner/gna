@@ -2,6 +2,7 @@ package watch_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ type fixture struct {
 	t   *testing.T
 	ctx context.Context
 	db  *store.Store
+	dsn string
 	m   *watch.Manager
 	sub subscription.Subscription
 	// unavailable, when set, is why the account cannot be read (e.g. a revoked connector).
@@ -34,8 +36,9 @@ type fixture struct {
 
 // The tick only takes a baseline, which is enough to see that a worker runs.
 func newFixture(t *testing.T) *fixture {
-	db := storetest.Open(t, storetest.DSN(t))
-	f := &fixture{t: t, ctx: t.Context(), db: db}
+	dsn := storetest.DSN(t)
+	db := storetest.Open(t, dsn)
+	f := &fixture{t: t, ctx: t.Context(), db: db, dsn: dsn}
 	tick := func(ctx context.Context, sub subscription.Subscription) (detector.Outcome, error) {
 		if c, _ := db.Cursor(ctx, sub.ID); c.Matches(sub) {
 			return detector.Outcome{}, nil
@@ -225,6 +228,17 @@ func TestUnavailableAccountPausesAndKeepsTheCursor(t *testing.T) {
 
 	revoked := errors.New("connector google:me@example.com is revoked")
 	f.unavailable.Store(&revoked)
+	raw, err := sql.Open("pgx", f.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for _, rename := range []string{"notice RENAME TO gone", "gone RENAME TO notice"} {
+		if _, err := raw.Exec("ALTER TABLE " + rename); err != nil {
+			t.Fatal(err)
+		}
+		f.reload() // the first cannot store the notice, so the next has to
+	}
 	f.reload()
 	f.reload()
 	if f.m.Worker("personal", "billing") != nil {
