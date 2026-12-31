@@ -319,7 +319,8 @@ func TestPersistentPushFailureLeavesOneNoticePerAccount(t *testing.T) {
 	// settle reloads for a while and returns each identity's push_failed notices.
 	settle := func(s *serving) (personal, company int) {
 		t.Helper()
-		for range 15 {
+		// Outlasts the 200 ms wait after an empty pull plus OutageAfter.
+		for range 40 {
 			s.reload()
 			time.Sleep(10 * time.Millisecond)
 		}
