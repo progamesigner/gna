@@ -119,7 +119,7 @@ func TestActiveSubscriptionStartsAWorker(t *testing.T) {
 	f := newFixture(t)
 	f.reload("billing")
 	f.waitCursor()
-	if f.m.Worker("personal", "billing") == nil || !f.m.Hint("personal", "billing") {
+	if f.m.Worker("personal", "billing") == nil {
 		t.Fatal("worker not running")
 	}
 }

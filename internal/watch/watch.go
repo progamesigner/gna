@@ -1,4 +1,4 @@
-// Package watch runs one supervised goroutine per subscription and reconciles them
+// Package watch runs one goroutine per subscription and reconciles them
 // with the subscription source.
 package watch
 
@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"runtime/debug"
 	"sync/atomic"
 	"time"
 
@@ -67,7 +66,7 @@ func StartWorker(sub subscription.Subscription, tick TickFunc, poll time.Duratio
 		sub: sub, tick: tick, poll: poll, backoff: backoff, log: log.With("subscription", sub.Key()),
 		hints: make(chan struct{}, 1), now: make(chan tickReq), cancel: cancel, done: make(chan struct{}),
 	}
-	go w.supervise(ctx)
+	go w.loop(ctx)
 	return w
 }
 
@@ -107,26 +106,8 @@ func (w *Worker) Stop() {
 	<-w.done
 }
 
-// supervise restarts the loop if it ever dies outside a tick.
-func (w *Worker) supervise(ctx context.Context) {
-	defer close(w.done)
-	for ctx.Err() == nil {
-		func() {
-			defer func() {
-				if p := recover(); p != nil {
-					w.log.Error("worker crashed; restarting", "panic", p, "stack", string(debug.Stack()))
-				}
-			}()
-			w.loop(ctx)
-		}()
-		select {
-		case <-ctx.Done():
-		case <-time.After(w.backoff.Base):
-		}
-	}
-}
-
 func (w *Worker) loop(ctx context.Context) {
+	defer close(w.done)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	failures := 0
@@ -135,36 +116,26 @@ func (w *Worker) loop(ctx context.Context) {
 		var reply chan result
 		trigger := detector.TriggerPoll
 		// Hints do not bypass failure backoff; one pending hint stays buffered until the timer fires.
-		var hints <-chan struct{}
-		if failures == 0 {
-			hints = w.hints
+		hints := w.hints
+		if failures > 0 {
+			hints = nil
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-hints:
 			trigger = detector.TriggerHint
-		default:
-			select {
-			case <-ctx.Done():
-				return
-			case <-hints:
+		case <-timer.C:
+			if hinted {
 				trigger = detector.TriggerHint
-			case <-timer.C:
-				if hinted {
-					trigger = detector.TriggerHint
-				}
-				if failures > 0 {
-					select {
-					case <-w.hints:
-						trigger = detector.TriggerHint
-					default:
-					}
-				}
-			case req := <-w.now:
-				reply = req.reply
-				trigger = req.trigger
 			}
+			select {
+			case <-w.hints:
+				trigger = detector.TriggerHint
+			default:
+			}
+		case req := <-w.now:
+			reply, trigger = req.reply, req.trigger
 		}
 		r := w.run(detector.WithTrigger(ctx, trigger))
 		if r.err == nil {

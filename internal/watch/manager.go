@@ -1,6 +1,7 @@
 package watch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -41,15 +42,10 @@ type Manager struct {
 	Log     *slog.Logger
 
 	mu      sync.Mutex
-	running map[string]*running
+	running map[string]*Worker
 	paused  map[string]store.Notice
 	// watching is false until the first reload has looked for time without polls.
 	watching bool
-}
-
-type running struct {
-	sub    subscription.Subscription
-	worker *Worker
 }
 
 // Run reloads every interval until ctx ends, then stops all workers.
@@ -65,59 +61,37 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// Hint asks one subscription's worker to tick now; false when it is not running.
-func (m *Manager) Hint(identity, slug string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r, ok := m.running[identity+":"+slug]
-	if ok && r.worker != nil {
-		r.worker.Hint()
-		return true
-	}
-	return false
-}
-
 // HintAccount wakes every running worker watching source for account (case-insensitive)
 // and returns how many workers were hinted.
 func (m *Manager) HintAccount(source, account string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := 0
-	for _, r := range m.running {
-		if r.worker != nil && r.sub.Source == source && strings.EqualFold(r.sub.Account, account) {
-			r.worker.Hint()
+	for _, w := range m.running {
+		if w.sub.Source == source && strings.EqualFold(w.sub.Account, account) {
+			w.Hint()
 			n++
 		}
 	}
 	return n
 }
 
+// Worker returns a subscription's worker, or nil when it is not running.
 func (m *Manager) Worker(identity, slug string) *Worker {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if r, ok := m.running[identity+":"+slug]; ok {
-		return r.worker
-	}
-	return nil
-}
-
-func (r *running) stop() {
-	if r.worker != nil {
-		r.worker.Stop()
-		r.worker = nil
-	}
+	return m.running[identity+":"+slug]
 }
 
 func (m *Manager) StopAll() {
 	m.mu.Lock()
-	for id, r := range m.running {
-		r.stop()
-		delete(m.running, id)
+	for key, w := range m.running {
+		w.Stop()
+		delete(m.running, key)
 	}
-	onStop := m.OnStop
 	m.mu.Unlock()
-	if onStop != nil {
-		onStop()
+	if m.OnStop != nil {
+		m.OnStop()
 	}
 }
 
@@ -125,7 +99,7 @@ func (m *Manager) StopAll() {
 func (m *Manager) Reload(ctx context.Context) []string {
 	m.mu.Lock()
 	if m.running == nil {
-		m.running = map[string]*running{}
+		m.running = map[string]*Worker{}
 	}
 	p, err := m.Plan(ctx)
 	if err != nil {
@@ -143,26 +117,21 @@ func (m *Manager) Reload(ctx context.Context) []string {
 	m.paused = p.paused
 	m.recordStalls(ctx, p)
 
-	for key, r := range m.running {
-		if _, ok := p.wanted[key]; !ok {
-			r.stop()
+	for key, w := range m.running {
+		if p.wanted[key] != w.sub {
+			w.Stop()
 			delete(m.running, key)
 		}
 	}
 	for key, sub := range p.wanted {
-		if r, ok := m.running[key]; ok {
-			if r.worker != nil && r.sub == sub {
-				continue
-			}
-			r.stop()
+		if m.running[key] == nil {
+			m.running[key] = StartWorker(sub, m.Tick, m.Poll, m.Backoff, m.Log)
 		}
-		m.running[key] = &running{sub: sub, worker: StartWorker(sub, m.Tick, m.Poll, m.Backoff, m.Log)}
 	}
 	keys := slices.Sorted(maps.Keys(m.running))
-	onReload := m.OnReload
 	m.mu.Unlock()
-	if onReload != nil {
-		onReload(ctx, p)
+	if m.OnReload != nil {
+		m.OnReload(ctx, p)
 	}
 	return keys
 }
@@ -248,17 +217,15 @@ func (m *Manager) recordStalls(ctx context.Context, p Plan) {
 		}
 	}
 	why := func(err error, fallback string) string {
-		if m.Cause != nil {
-			if cause := m.Cause(err); cause != "" {
-				return cause
-			}
+		if m.Cause == nil {
+			return fallback
 		}
-		return fallback
+		return cmp.Or(m.Cause(err), fallback)
 	}
 	for _, key := range slices.Sorted(maps.Keys(p.wanted)) {
 		var failure error
-		if r, ok := m.running[key]; ok && r.worker != nil {
-			failure = r.worker.Failure()
+		if w := m.running[key]; w != nil {
+			failure = w.Failure()
 		}
 		if failure == nil {
 			stall(key, p.wanted[key].ID, store.CauseNoPoll, "")
