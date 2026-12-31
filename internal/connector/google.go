@@ -217,7 +217,7 @@ func (g *Google) Verify(ctx context.Context, id string) error {
 	token, err := oauth.Refresh(ctx, g.HTTP, g.tokenURL(), client, grant)
 	if oauth.IsRevoked(err) {
 		_, _ = g.Store.RevokeConnector(ctx, id, grant)
-		return fmt.Errorf("%s: Google refused the token; run `gna connector add google --identity %s --account %s` again", id, c.Identity, c.Account)
+		return fmt.Errorf("%s: Google refused the token; %s", id, addAgain(c))
 	}
 	if err != nil {
 		return err
@@ -263,7 +263,7 @@ func (g *Google) Tokens(account string) *oauth.Source {
 				return
 			}
 			if c, readErr := g.Store.Connector(ctx, id); readErr == nil {
-				_ = g.Store.Notice(ctx, store.Notice{Kind: store.NoticeConnectorRevoked, ConnectorID: c.ID, Detail: err.Error()})
+				_ = g.Store.Notice(ctx, store.Notice{Kind: store.NoticeConnectorRevoked, ConnectorID: c.ID, Detail: err.Error() + "; " + addAgain(c)})
 			}
 		},
 	}
@@ -280,6 +280,10 @@ func (g *Google) forget(account string) {
 // ErrRevoked means the provider refused the account's token; a person must authorize again.
 var ErrRevoked = errors.New("revoked")
 
+func addAgain(c store.Connector) string {
+	return fmt.Sprintf("run `gna connector add google --identity %s --account %s` again", c.Identity, c.Account)
+}
+
 // Check says why a source needing scopes cannot read account now, or nil. It returns
 // store.ErrUnreadable when the database does not say.
 func (g *Google) Check(ctx context.Context, identity, account string, scopes []string) error {
@@ -295,7 +299,7 @@ func (g *Google) Check(ctx context.Context, identity, account string, scopes []s
 	}
 	if c.Status != store.ConnectorActive {
 		if c.Status == store.ConnectorRevoked {
-			return fmt.Errorf("connector %s is %w", c.Ref(), ErrRevoked)
+			return fmt.Errorf("connector %s is %w; %s", c.Ref(), ErrRevoked, addAgain(c))
 		}
 		return fmt.Errorf("connector %s is %s", c.Ref(), c.Status)
 	}

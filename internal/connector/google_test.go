@@ -212,6 +212,8 @@ func TestStateMismatchIsRejected(t *testing.T) {
 	}
 }
 
+const addAgain = "gna connector add google --identity personal --account " + account
+
 func TestRevokedGrantMarksTheConnector(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.add(nil, f.browser("good-code")); err != nil {
@@ -224,7 +226,7 @@ func TestRevokedGrantMarksTheConnector(t *testing.T) {
 	if err := f.c.Verify(t.Context(), "google:"+account); err == nil {
 		t.Fatal("verify passed with a revoked grant")
 	}
-	if err := f.c.Check(t.Context(), "personal", account, nil); err == nil || !strings.Contains(err.Error(), "revoked") {
+	if err := f.c.Check(t.Context(), "personal", account, nil); !errors.Is(err, connector.ErrRevoked) || !strings.Contains(err.Error(), addAgain) {
 		t.Fatalf("check = %v", err)
 	}
 }
@@ -241,7 +243,7 @@ func TestServingWithARevokedGrantLeavesANotice(t *testing.T) {
 		}
 	}
 	n, _ := f.db.Notices(t.Context())
-	if len(n) != 1 || n[0].Kind != "connector_revoked" || n[0].Subject != "google:"+account {
+	if len(n) != 1 || n[0].Kind != "connector_revoked" || !strings.Contains(n[0].Detail, addAgain) || n[0].Subject != "google:"+account {
 		t.Fatalf("notices = %+v", n)
 	}
 	if c, _ := f.db.Connector(t.Context(), "google:"+account); c.Status != store.ConnectorRevoked {

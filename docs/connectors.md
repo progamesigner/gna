@@ -97,7 +97,7 @@ and exits with an error if any failed.
 
 When Google refuses a refresh token, Gná marks the connector `revoked`. Unless
 `connector verify` was the one to find out, there is also a
-`connector_revoked` line in `gna notices`. The connector's subscriptions pause
+`connector_revoked` line in `gna notices` with the command to run. The connector's subscriptions pause
 and keep their cursors. If you have already authorized the account again when
 Google refuses the old token, the connector stays active with the new one.
 

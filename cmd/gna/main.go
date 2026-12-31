@@ -555,8 +555,8 @@ func (a *app) gmailLabels(ctx context.Context, args []string, out io.Writer) err
 	if err != nil {
 		return err
 	}
-	if c.Status != store.ConnectorActive {
-		return fmt.Errorf("connector %s is %s", c.Ref(), c.Status)
+	if err := a.google.Check(ctx, c.Identity, c.Account, nil); err != nil {
+		return err
 	}
 	labels, err := a.gmailClient(c.Account).Labels(ctx)
 	if err != nil {
