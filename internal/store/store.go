@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -54,7 +55,11 @@ type conn struct{ net.Conn }
 
 func (c conn) Read(b []byte) (int, error) {
 	_ = c.SetReadDeadline(time.Now().Add(silence))
-	return c.Conn.Read(b)
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		_ = c.Close() // pgx may read again, which would start another wait
+	}
+	return n, err
 }
 
 func (c conn) Write(b []byte) (int, error) {

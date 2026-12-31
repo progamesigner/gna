@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -481,33 +480,13 @@ func TestFailedEventAndNoticeCommitTogether(t *testing.T) {
 
 func TestSilentDatabaseFails(t *testing.T) {
 	t.Parallel()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	db := storetest.Open(t, storetest.DSN(t)).DB()
+	var idle string
+	if err := db.QueryRow("SHOW idle_in_transaction_session_timeout").Scan(&idle); err != nil || idle != "5s" {
+		t.Fatalf("idle timeout %q: %v", idle, err)
 	}
-	defer l.Close()
-	db := storetest.Open(t, "postgres://u:p@"+l.Addr().String()+"/x?sslmode=disable")
-	failed := make(chan error, 1)
-	go func() {
-		_, err := db.Connectors(context.Background())
-		failed <- err
-	}()
-	c, err := l.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	startup := make([]byte, 1024)
-	n, err := c.Read(startup)
-	if err != nil || !strings.Contains(string(startup[:n]), "idle_in_transaction_session_timeout\x005s\x00") {
-		t.Fatalf("startup message %q: %v", startup[:n], err)
-	}
-	select {
-	case err := <-failed:
-		if err == nil {
-			t.Fatal("query succeeded")
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("still waiting for a silent database")
+	start := time.Now()
+	if _, err := db.Exec("SELECT pg_sleep(15)"); err == nil || time.Since(start) > 13*time.Second {
+		t.Fatal("waited past the limit", time.Since(start), err)
 	}
 }
