@@ -165,7 +165,7 @@ func (s *Store) Connector(ctx context.Context, ref string) (Connector, error) {
 	}
 	c, err := scanConnector(queryRow(ctx, s.db, selectConnectors().WHERE(isConnector(kind, account))))
 	if errors.Is(err, sql.ErrNoRows) {
-		return c, ErrNotFound
+		return c, fmt.Errorf("%w: connector %s, see gna connector list", ErrNotFound, ref)
 	}
 	return c, err
 }

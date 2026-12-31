@@ -51,6 +51,20 @@ func TestConnectorListShowsIdentity(t *testing.T) {
 	}
 }
 
+func TestAnUnknownConnectorIsNamed(t *testing.T) {
+	db := storetest.Open(t, storetest.DSN(t))
+	a := &app{db: db, google: &connector.Google{Store: db}}
+	const ref = "google:typo@example.com"
+	for name, err := range map[string]error{
+		"remove": a.connectorRemove(t.Context(), []string{ref}, io.Discard),
+		"verify": a.google.Verify(t.Context(), ref),
+	} {
+		if err == nil || !strings.Contains(err.Error(), ref) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 // cli runs one command against db and returns its output.
 func cli(t *testing.T, a *app, args ...string) (string, error) {
 	t.Helper()
