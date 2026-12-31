@@ -53,7 +53,7 @@ func (e *env) open() {
 	gm := &gmail.Source{
 		Client:         func(string) *gmail.Client { return e.gmail.Client() },
 		Store:          e.db,
-		ResyncSkew:     5 * time.Minute,
+		ResyncSkew:     24 * time.Hour,
 		MaxResyncPages: 10,
 	}
 	e.d = &detector.Detector{Sources: map[string]source.Source{"gmail": gm}, Store: e.db, Log: quiet}
@@ -412,9 +412,10 @@ func TestExpiredCursorResyncsOnce(t *testing.T) {
 
 	// Gmail drops our history window while mail keeps arriving.
 	e.gmail.ExpireHistory()
-	var gap []string
-	for _, thread := range []string{"t-gap-1", "t-gap-2", "t-gap-3"} {
-		gap = append(gap, e.gmail.Add(thread, []string{label}, time.Time{}))
+	gap := []string{
+		e.gmail.Add("t-delayed", []string{label}, now.Add(-4*time.Hour)),
+		e.gmail.Add("t-gap-2", []string{label}, time.Time{}),
+		e.gmail.Add("t-gap-3", []string{label}, time.Time{}),
 	}
 	e.tick(events(3))
 	if got := e.messageIDs(); !slices.Equal(got, append([]string{seen}, gap...)) {

@@ -173,7 +173,7 @@ that, Gná resyncs:
 
 1. It lists the label, newest first, and reports the messages it has not
    reported before that arrived after the last successful poll, minus
-   `GNA_RESYNC_SKEW` (five minutes by default).
+   `GNA_RESYNC_SKEW` (24 hours by default).
 2. It stores the events and a fresh cursor.
 3. It writes a `cursor_expired` notice.
 

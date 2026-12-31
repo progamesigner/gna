@@ -19,7 +19,7 @@ database and set with `gna` commands.
 | `GNA_SECRET_KEY` | required | 32 bytes in base64. Make one with `gna key generate` |
 | `GNA_POLL_INTERVAL` | `5m` | How often each subscription is polled. Above `5m` it also raises the [outage threshold](health.md#what-counts-as-an-outage) |
 | `GNA_RELOAD_INTERVAL` | `1m` | How often `serve` reads subscriptions and connectors again |
-| `GNA_RESYNC_SKEW` | `5m` | How far before the last successful poll a [resync](subscriptions.md#when-gmail-no-longer-has-the-history) still reports mail |
+| `GNA_RESYNC_SKEW` | `24h` | How far before the last successful poll a [resync](subscriptions.md#when-gmail-no-longer-has-the-history) still reports mail |
 | `GNA_BACKOFF_BASE` | `1s` | The wait after a first failed poll, pull or `watch` registration. It doubles with each further failure |
 | `GNA_BACKOFF_MAX` | `5m` | The longest wait between failed polls, pulls or `watch` registrations |
 

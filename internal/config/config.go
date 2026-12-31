@@ -50,7 +50,7 @@ func Load(env func(string) string) (Config, error) {
 	}{
 		{"GNA_POLL_INTERVAL", "5m", &c.PollInterval},
 		{"GNA_RELOAD_INTERVAL", "1m", &c.ReloadInterval},
-		{"GNA_RESYNC_SKEW", "5m", &c.ResyncSkew},
+		{"GNA_RESYNC_SKEW", "24h", &c.ResyncSkew},
 		{"GNA_BACKOFF_BASE", "1s", &c.BackoffBase},
 		{"GNA_BACKOFF_MAX", "5m", &c.BackoffMax},
 	} {
