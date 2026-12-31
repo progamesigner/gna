@@ -200,11 +200,7 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 	for _, r := range records {
 		c := report(r.SubscriptionRecord, r.Cursor, r.Outages, from, to, now, cmp.Or(a.db.OutageAfter, store.DefaultOutageAfter))
 		all = append(all, c)
-		last := "-"
-		if !c.lastSync.IsZero() {
-			last = c.lastSync.UTC().Format(time.RFC3339)
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%d\n", c.name, c.account, c.state, last, c.covered(), len(c.gaps), c.longest().Round(time.Second), r.Fallback)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%d\n", c.name, c.account, c.state, stamp(c.lastSync, "-"), c.covered(), len(c.gaps), c.longest().Round(time.Second), r.Fallback)
 	}
 	if err := w.Flush(); err != nil {
 		return err
@@ -213,15 +209,11 @@ func (a *app) health(ctx context.Context, args []string, out io.Writer) error {
 	fmt.Fprintln(w, "SUBSCRIPTION\tSTART\tEND\tIN PERIOD\tCAUSE\tMAIL\tDETAIL")
 	for _, c := range all {
 		for _, g := range c.gaps {
-			end := "open"
-			if !g.EndedAt.IsZero() {
-				end = g.EndedAt.UTC().Format(time.RFC3339)
-			}
 			mail := mailState(g.Outage)
 			if g.RecoveredItems != nil {
 				mail += fmt.Sprintf(", recovered items: %d, missed: unknown", *g.RecoveredItems)
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.name, g.StartedAt.UTC().Format(time.RFC3339), end,
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.name, stamp(g.StartedAt, "-"), stamp(g.EndedAt, "open"),
 				g.within.Round(time.Second), strings.Join(g.Causes, ","), mail, oneLine(g.Detail))
 		}
 	}

@@ -5,6 +5,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/url"
@@ -25,12 +26,6 @@ type Config struct {
 }
 
 func Load(env func(string) string) (Config, error) {
-	get := func(name, fallback string) string {
-		if v := env(name); v != "" {
-			return v
-		}
-		return fallback
-	}
 	c := Config{DatabaseURL: env("GNA_DATABASE_URL")}
 	var errs []error
 	u, err := url.Parse(c.DatabaseURL)
@@ -54,7 +49,7 @@ func Load(env func(string) string) (Config, error) {
 		{"GNA_BACKOFF_BASE", "1s", &c.BackoffBase},
 		{"GNA_BACKOFF_MAX", "5m", &c.BackoffMax},
 	} {
-		v, err := time.ParseDuration(get(d.name, d.fallback))
+		v, err := time.ParseDuration(cmp.Or(env(d.name), d.fallback))
 		if err != nil || v <= 0 {
 			errs = append(errs, fmt.Errorf("%s must be a positive duration", d.name))
 		}

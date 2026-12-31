@@ -81,6 +81,14 @@ func (a *app) status(ctx context.Context, out io.Writer) error {
 	return a.writeWatches(out, watches, true)
 }
 
+// stamp prints t in UTC, or none when it is unknown.
+func stamp(t time.Time, none string) string {
+	if t.IsZero() {
+		return none
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
 func (a *app) writeWatches(out io.Writer, watches []store.GmailWatch, includeIdentity bool) error {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	identity := ""
@@ -90,17 +98,11 @@ func (a *app) writeWatches(out io.Writer, watches []store.GmailWatch, includeIde
 	fmt.Fprintf(w, "CONNECTOR%s\tSTATE\tEXPIRES\tRENEWED\tLAST ERROR\n", identity)
 	now := a.clock()
 	for _, gw := range watches {
-		exp, ren := "-", "-"
-		if !gw.ExpiresAt.IsZero() {
-			exp = gw.ExpiresAt.UTC().Format(time.RFC3339)
-		}
-		if !gw.RenewedAt.IsZero() {
-			ren = gw.RenewedAt.UTC().Format(time.RFC3339)
-		}
 		if includeIdentity {
 			identity = "\t" + gw.Identity
 		}
-		fmt.Fprintf(w, "%s%s\t%s\t%s\t%s\t%s\n", gw.Ref(), identity, gw.State(now, gmail.WatchWarnBefore), exp, ren, oneLine(gw.LastError))
+		fmt.Fprintf(w, "%s%s\t%s\t%s\t%s\t%s\n", gw.Ref(), identity, gw.State(now, gmail.WatchWarnBefore),
+			stamp(gw.ExpiresAt, "-"), stamp(gw.RenewedAt, "-"), oneLine(gw.LastError))
 	}
 	return w.Flush()
 }
@@ -136,13 +138,9 @@ func (a *app) events(ctx context.Context, args []string, out io.Writer) error {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "ID\tCREATED\tSUBSCRIPTION\tSTATUS\tTRIGGER\tACCOUNT\tOBJECT\tITEMS\tATTEMPTS\tLAST ERROR\tRECEIVED\tAUTO REPLY\tSENDER\tSUBJECT")
 	for _, e := range events {
-		received := "-"
-		if !e.ReceivedAt.IsZero() {
-			received = e.ReceivedAt.UTC().Format(time.RFC3339)
-		}
 		fmt.Fprintf(w, "%d\t%s\t%s:%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n", e.ID, e.CreatedAt.Format(time.RFC3339),
 			e.Identity, e.Subscription, e.Status, e.Trigger, e.Account, e.ObjectID, strings.Join(e.ItemIDs, ","),
-			e.Attempts, oneLine(e.LastError), received, e.AutoReply, e.Sender, e.Subject)
+			e.Attempts, oneLine(e.LastError), stamp(e.ReceivedAt, "-"), e.AutoReply, e.Sender, e.Subject)
 	}
 	return w.Flush()
 }

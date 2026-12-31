@@ -1,5 +1,4 @@
--- Gná's baseline schema for PostgreSQL. migrations/sqlite/0001_baseline.sql is the same
--- schema in SQLite terms: keep the two aligned, table by table and constraint by constraint.
+-- Gná's baseline schema.
 
 -- Encrypted deployment secrets, e.g. the Google OAuth client.
 CREATE TABLE credential (
