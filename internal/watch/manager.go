@@ -130,12 +130,12 @@ func (m *Manager) Reload(ctx context.Context) []string {
 	p, err := m.Plan(ctx)
 	if err != nil {
 		m.Log.Error("cannot read subscriptions; workers keep running", "error", err)
-		keys := sortedKeys(m.running)
+		keys := slices.Sorted(maps.Keys(m.running))
 		m.mu.Unlock()
 		return keys
 	}
 	// Report each pause once, until it changes or goes away.
-	for _, key := range sortedKeys(p.paused) {
+	for _, key := range slices.Sorted(maps.Keys(p.paused)) {
 		if m.paused[key] != p.paused[key] {
 			m.notice(ctx, p.paused[key])
 		}
@@ -158,7 +158,7 @@ func (m *Manager) Reload(ctx context.Context) []string {
 		}
 		m.running[key] = &running{sub: sub, worker: StartWorker(sub, m.Tick, m.Poll, m.Backoff, m.Log)}
 	}
-	keys := sortedKeys(m.running)
+	keys := slices.Sorted(maps.Keys(m.running))
 	onReload := m.OnReload
 	m.mu.Unlock()
 	if onReload != nil {
@@ -180,7 +180,7 @@ type Plan struct {
 // Running lists the subscriptions that would run, by key.
 func (p Plan) Running() []subscription.Subscription {
 	var out []subscription.Subscription
-	for _, k := range sortedKeys(p.wanted) {
+	for _, k := range slices.Sorted(maps.Keys(p.wanted)) {
 		out = append(out, p.wanted[k])
 	}
 	return out
@@ -255,7 +255,7 @@ func (m *Manager) recordStalls(ctx context.Context, p Plan) {
 		}
 		return fallback
 	}
-	for _, key := range sortedKeys(p.wanted) {
+	for _, key := range slices.Sorted(maps.Keys(p.wanted)) {
 		var failure error
 		if r, ok := m.running[key]; ok && r.worker != nil {
 			failure = r.worker.Failure()
@@ -266,7 +266,7 @@ func (m *Manager) recordStalls(ctx context.Context, p Plan) {
 			stall(key, p.wanted[key].ID, why(failure, store.CauseReadFailed), failure.Error())
 		}
 	}
-	for _, key := range sortedKeys(p.stopped) {
+	for _, key := range slices.Sorted(maps.Keys(p.stopped)) {
 		id, err := p.paused[key].SubscriptionID, p.stopped[key]
 		if !m.watching {
 			stall(key, id, store.CauseNoPoll, "")
@@ -280,13 +280,4 @@ func (m *Manager) notice(ctx context.Context, n store.Notice) {
 	if err := m.Store.Notice(ctx, n); err != nil {
 		m.Log.Error("cannot record notice", "kind", n.Kind, "subscription_id", n.SubscriptionID, "error", err)
 	}
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
 }

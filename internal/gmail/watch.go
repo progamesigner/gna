@@ -162,7 +162,7 @@ func (k *WatchKeeper) Sync(ctx context.Context, topic string, active []WatchAcco
 }
 
 func (k *WatchKeeper) syncOne(ctx context.Context, topic string, a WatchAccount, now time.Time) {
-	labels := sortedUnique(a.LabelIDs)
+	labels := slices.Compact(slices.Sorted(slices.Values(a.LabelIDs)))
 	ref := store.ConnectorRef("google", a.Account)
 	w, err := k.Store.GmailWatch(ctx, a.ConnectorID)
 	if err != nil {
@@ -246,13 +246,4 @@ func (k *WatchKeeper) checkExpiry(ctx context.Context, w *store.GmailWatch, now 
 	if _, err := k.Store.NotifyGmailWatch(ctx, w.ConnectorID, w.ExpiresAt, kind, detail, now); err != nil {
 		k.Log.Error("cannot record watch notice", "kind", kind, "connector", w.Ref(), "error", err)
 	}
-}
-
-func sortedUnique(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := slices.Clone(in)
-	slices.Sort(out)
-	return slices.Compact(out)
 }

@@ -4,10 +4,9 @@ package connector
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/oauth2"
 
 	"github.com/progamesigner/gna/internal/oauth"
 	"github.com/progamesigner/gna/internal/store"
@@ -55,20 +56,13 @@ type Google struct {
 }
 
 func (g *Google) authURL() string {
-	return or(g.AuthURL, "https://accounts.google.com/o/oauth2/v2/auth")
+	return cmp.Or(g.AuthURL, "https://accounts.google.com/o/oauth2/v2/auth")
 }
 func (g *Google) tokenURL() string {
-	return or(g.TokenURL, "https://oauth2.googleapis.com/token")
+	return cmp.Or(g.TokenURL, "https://oauth2.googleapis.com/token")
 }
 func (g *Google) userInfoURL() string {
-	return or(g.UserInfoURL, "https://openidconnect.googleapis.com/v1/userinfo")
-}
-
-func or(v, fallback string) string {
-	if v != "" {
-		return v
-	}
-	return fallback
+	return cmp.Or(g.UserInfoURL, "https://openidconnect.googleapis.com/v1/userinfo")
 }
 
 func (g *Google) SetClient(ctx context.Context, c oauth.Client) error {
@@ -113,28 +107,18 @@ func (g *Google) Add(ctx context.Context, identity, account string, scopes []str
 	if len(requested) == 0 {
 		return store.Connector{}, errors.New("at least one scope is required")
 	}
-	ln, err := net.Listen("tcp", or(listen, "127.0.0.1:0"))
+	ln, err := net.Listen("tcp", cmp.Or(listen, "127.0.0.1:0"))
 	if err != nil {
 		return store.Connector{}, err
 	}
 	defer ln.Close()
 	redirect := redirectURL(ln.Addr().(*net.TCPAddr))
-	verifier, state := random(), random()
-	challenge := sha256.Sum256([]byte(verifier))
-
-	q := url.Values{
-		"client_id":             {client.ID},
-		"redirect_uri":          {redirect},
-		"response_type":         {"code"},
-		"scope":                 {strings.Join(append(slices.Clone(requested), "openid", "email"), " ")},
-		"access_type":           {"offline"},
-		"prompt":                {"consent"},
-		"login_hint":            {account},
-		"state":                 {state},
-		"code_challenge":        {base64.RawURLEncoding.EncodeToString(challenge[:])},
-		"code_challenge_method": {"S256"},
-	}
-	fmt.Fprintf(out, "Open this address in any browser and sign in as %s:\n\n%s\n\n", account, g.authURL()+"?"+q.Encode())
+	verifier, state := oauth2.GenerateVerifier(), rand.Text()
+	consent := oauth2.Config{ClientID: client.ID, RedirectURL: redirect, Endpoint: oauth2.Endpoint{AuthURL: g.authURL()},
+		Scopes: append(slices.Clone(requested), "openid", "email")}
+	address := consent.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce,
+		oauth2.SetAuthURLParam("login_hint", account), oauth2.S256ChallengeOption(verifier))
+	fmt.Fprintf(out, "Open this address in any browser and sign in as %s:\n\n%s\n\n", account, address)
 	fmt.Fprintf(out, "After consent the browser goes to %s\n", redirect)
 	fmt.Fprintln(out, "- If gna runs on the browser's machine, it continues by itself.")
 	fmt.Fprintln(out, "- If gna runs elsewhere (a pod, over SSH), that page will not load: copy the whole")
@@ -345,14 +329,6 @@ func pastedQuery(line string) (url.Values, error) {
 		return nil, err
 	}
 	return u.Query(), nil
-}
-
-func random() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
 }
 
 // waitForCode returns the authorization code from whichever arrives first: the

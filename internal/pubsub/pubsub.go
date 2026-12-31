@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -51,20 +52,9 @@ func validateResource(name, kind, label string) error {
 	return nil
 }
 
-func validSegment(s string) bool {
-	if len(s) == 0 || len(s) > 255 || strings.Contains(s, "..") {
-		return false
-	}
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '-', r == '_', r == '.', r == '~', r == '+', r == '%':
-		default:
-			return false
-		}
-	}
-	return true
-}
+var segment = regexp.MustCompile(`^[\w.~+%-]{1,255}$`)
+
+func validSegment(s string) bool { return segment.MatchString(s) && !strings.Contains(s, "..") }
 
 // ValidateCredentials checks that raw is a Google Cloud service account JSON key with a
 // parseable private key, and returns its client_email.

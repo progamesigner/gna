@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -139,12 +140,7 @@ var ErrUnknownSource = errors.New("unknown source")
 func FilterKey(filterKeys map[string]string, source string) (string, error) {
 	key, ok := filterKeys[source]
 	if !ok {
-		known := make([]string, 0, len(filterKeys))
-		for k := range filterKeys {
-			known = append(known, k)
-		}
-		slices.Sort(known)
-		return "", fmt.Errorf("%w %q (known: %v)", ErrUnknownSource, source, known)
+		return "", fmt.Errorf("%w %q (known: %v)", ErrUnknownSource, source, slices.Sorted(maps.Keys(filterKeys)))
 	}
 	return key, nil
 }

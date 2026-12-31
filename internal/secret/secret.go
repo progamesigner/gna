@@ -22,9 +22,7 @@ type Box struct {
 // NewKey returns a fresh random key, base64-encoded for GNA_SECRET_KEY.
 func NewKey() string {
 	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		panic(err)
-	}
+	rand.Read(key)
 	return base64.StdEncoding.EncodeToString(key)
 }
 
@@ -38,7 +36,7 @@ func Open(encoded string) (*Box, error) {
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return nil, err
 	}
@@ -50,11 +48,7 @@ func (*Box) String() string { return "secret.Box{redacted}" }
 // Seal encrypts plaintext. The label (e.g. a row's id) is authenticated, so a sealed
 // value copied to another row fails to open.
 func (b *Box) Seal(label string, plaintext []byte) string {
-	nonce := make([]byte, b.aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		panic(err)
-	}
-	sealed := b.aead.Seal(nonce, nonce, plaintext, []byte(label))
+	sealed := b.aead.Seal(nil, nil, plaintext, []byte(label))
 	return prefix + base64.StdEncoding.EncodeToString(sealed)
 }
 
@@ -64,11 +58,10 @@ func (b *Box) Open(label, sealed string) ([]byte, error) {
 		return nil, errors.New("secret: unknown format")
 	}
 	data, err := base64.StdEncoding.DecodeString(raw)
-	if err != nil || len(data) < b.aead.NonceSize() {
+	if err != nil {
 		return nil, errors.New("secret: corrupt value")
 	}
-	n := b.aead.NonceSize()
-	plain, err := b.aead.Open(nil, data[:n], data[n:], []byte(label))
+	plain, err := b.aead.Open(nil, nil, data, []byte(label))
 	if err != nil {
 		return nil, fmt.Errorf("secret: cannot decrypt %s (wrong GNA_SECRET_KEY?)", label)
 	}
