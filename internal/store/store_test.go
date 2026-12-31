@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -475,5 +476,38 @@ func TestFailedEventAndNoticeCommitTogether(t *testing.T) {
 	}
 	if db.RetryEvent(ctx, "personal", events[0].ID) == nil {
 		t.Fatal("retried archived event")
+	}
+}
+
+func TestSilentDatabaseFails(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	db := storetest.Open(t, "postgres://u:p@"+l.Addr().String()+"/x?sslmode=disable")
+	failed := make(chan error, 1)
+	go func() {
+		_, err := db.Connectors(context.Background())
+		failed <- err
+	}()
+	c, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	startup := make([]byte, 1024)
+	n, err := c.Read(startup)
+	if err != nil || !strings.Contains(string(startup[:n]), "idle_in_transaction_session_timeout\x005s\x00") {
+		t.Fatalf("startup message %q: %v", startup[:n], err)
+	}
+	select {
+	case err := <-failed:
+		if err == nil {
+			t.Fatal("query succeeded")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("still waiting for a silent database")
 	}
 }

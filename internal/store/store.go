@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
 	"time"
 
 	pg "github.com/go-jet/jet/v2/postgres"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/progamesigner/gna/internal/db/gna/public/table"
 	"github.com/progamesigner/gna/internal/secret"
@@ -45,12 +47,39 @@ type Store struct {
 	OutageAfter time.Duration
 }
 
+const silence = 10 * time.Second
+
+// conn fails when PostgreSQL stays silent, whichever query is waiting; a long reply keeps it alive.
+type conn struct{ net.Conn }
+
+func (c conn) Read(b []byte) (int, error) {
+	_ = c.SetReadDeadline(time.Now().Add(silence))
+	return c.Conn.Read(b)
+}
+
+func (c conn) Write(b []byte) (int, error) {
+	_ = c.SetWriteDeadline(time.Now().Add(silence))
+	return c.Conn.Write(b)
+}
+
 // Open prepares a connection to a database that dbmate has migrated.
 func Open(dsn string, box *secret.Box, log *slog.Logger) (*Store, error) {
-	db, err := sql.Open("pgx", dsn)
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
 	}
+	// A process that vanishes inside a transaction must not keep its row locks.
+	if _, ok := cfg.RuntimeParams["idle_in_transaction_session_timeout"]; !ok {
+		cfg.RuntimeParams["idle_in_transaction_session_timeout"] = "5s"
+	}
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{Timeout: silence}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return conn{c}, nil
+	}
+	db := stdlib.OpenDB(*cfg)
 	return &Store{db: db, box: box, log: log}, nil
 }
 
