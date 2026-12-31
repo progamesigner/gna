@@ -17,7 +17,8 @@ CI also builds `./cmd/gna` with `CGO_ENABLED=0` for Linux, macOS and Windows
 on amd64 and arm64, so a dependency that needs cgo breaks the build. After
 building the image, it checks that `gna version` matches the `VERSION` file
 and that `connector list`, `subscription list` and `status` run in the
-container with a read-only filesystem against PostgreSQL 18.
+container with a read-only filesystem against PostgreSQL 18. It also
+generates the tables in `internal/db` again and fails if they changed.
 
 ## Tests
 
@@ -51,7 +52,7 @@ Without the variable, Go skips database tests. CI sets it.
 | Starting, stopping and pausing subscriptions | `internal/watch/manager_test.go` |
 | Consent, grant checks and revoked tokens | `internal/connector/google_test.go`, `internal/oauth/oauth_test.go` |
 | Encryption of stored secrets | `internal/secret/secret_test.go`, `internal/store/store_test.go` |
-| Migrations and upgrades | `internal/store/migrate_test.go` |
+| The settings file | `internal/config/config_test.go` |
 | The commands and their output | `cmd/gna` |
 
 ## How a poll runs
@@ -75,9 +76,21 @@ The schema uses singular table names, an `id` identity key, business keys as
 named unique constraints, `timestamptz` and `jsonb` columns, and a CHECK on
 every status column.
 
-Add each migration as a SQL file under `internal/store/migrations/postgres`
-and list it in `internal/store/migrate.go`. Gná runs each file in its own
-transaction. Migrations only go forward. To undo one, add another.
+Add each migration to `migrations` as a dbmate SQL file. dbmate runs each file
+in its own transaction. The version before must keep working on the new schema,
+because it still runs while the new one rolls out. Start a file that changes an
+existing table with `SET LOCAL lock_timeout = '3s';`, so that it does not block
+that version for long.
+
+The store builds its queries with [Jet](https://github.com/go-jet/jet) from the
+tables in `internal/db`. After a new migration, generate them again from a
+disposable database named `gna` and commit the result:
+
+```sh
+export DATABASE_URL='postgres://postgres:test@localhost:5432/gna?sslmode=disable'
+go tool dbmate --migrations-dir migrations --no-dump-schema --migration-lock migrate
+go generate ./internal/store
+```
 
 ## Releases
 

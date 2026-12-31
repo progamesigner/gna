@@ -2,7 +2,6 @@
 package storetest
 
 import (
-	"context"
 	"crypto/rand"
 	"database/sql"
 	"errors"
@@ -12,6 +11,9 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/amacneil/dbmate/v2/pkg/dbmate"
+	_ "github.com/amacneil/dbmate/v2/pkg/driver/postgres"
 
 	"github.com/progamesigner/gna/internal/secret"
 	"github.com/progamesigner/gna/internal/store"
@@ -23,7 +25,7 @@ var Quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 // Key is a fixed test key, so a reopened database can still be decrypted.
 var Key, _ = secret.Open("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
 
-// DSN creates a schema that survives reopening the store until the test ends.
+// DSN creates a migrated schema that survives reopening the store until the test ends.
 func DSN(t *testing.T) string {
 	t.Helper()
 	base := os.Getenv("GNA_TEST_POSTGRES_URL")
@@ -51,13 +53,21 @@ func DSN(t *testing.T) string {
 	q := u.Query()
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
+	m := dbmate.New(u)
+	m.MigrationsDir = []string{"../../migrations"}
+	m.AutoDumpSchema = false
+	m.UseMigrationLock = true
+	m.Log = io.Discard
+	if err := m.Migrate(); err != nil {
+		t.Fatal(err)
+	}
 	return u.String()
 }
 
 // Open opens dsn with the test key and closes it when the test ends.
 func Open(t *testing.T, dsn string) *store.Store {
 	t.Helper()
-	db, err := store.Open(context.Background(), dsn, Key, Quiet)
+	db, err := store.Open(dsn, Key, Quiet)
 	if err != nil {
 		t.Fatal(err)
 	}

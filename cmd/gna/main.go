@@ -74,15 +74,18 @@ const usage = `Usage: gna <command>
                                           back to Shadow mode for that pair
   sink list
 
-Environment: GNA_DATABASE_URL (required PostgreSQL URL), GNA_SECRET_KEY, and for
-serve GNA_POLL_INTERVAL, GNA_RELOAD_INTERVAL.
+Settings: gna.yaml in the working directory, or the file GNA_CONFIG_FILE names.
 `
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "gna:", err)
+		if len(os.Args) == 1 || os.Args[1] == "serve" {
+			slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("cannot serve", "error", err)
+		} else {
+			fmt.Fprintln(os.Stderr, "gna:", err)
+		}
 		os.Exit(1)
 	}
 }
@@ -102,7 +105,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		fmt.Fprint(out, usage)
 		return nil
 	}
-	app, err := open(ctx)
+	app, err := open()
 	if err != nil {
 		return err
 	}
@@ -172,13 +175,13 @@ type app struct {
 	watches *gmail.WatchKeeper
 }
 
-func open(ctx context.Context) (*app, error) {
-	cfg, err := config.Load(os.Getenv)
+func open() (*app, error) {
+	cfg, err := config.Load()
 	if err != nil {
 		return nil, err
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	db, err := store.Open(ctx, cfg.DatabaseURL, cfg.Box, log)
+	db, err := store.Open(cfg.DatabaseURL, cfg.Box, log)
 	if err != nil {
 		return nil, err
 	}
@@ -297,11 +300,15 @@ func outageCause(err error) string {
 }
 
 func serve(ctx context.Context) error {
-	a, err := open(ctx)
+	a, err := open()
 	if err != nil {
 		return err
 	}
 	defer a.db.Close()
+	// Reloads only log a failed read, so a database that cannot be read has to stop serve here.
+	if _, err := a.db.Subscriptions(ctx, "", subscription.StatusActive); err != nil {
+		return err
+	}
 	m, _ := a.pipeline()
 	a.log.Info("gna started")
 	m.Run(ctx, a.cfg.ReloadInterval)

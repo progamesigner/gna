@@ -10,29 +10,36 @@ sharing one.
 
 ## Settings
 
-Everything else, including accounts, subscriptions and tokens, is in the
-database and set with `gna` commands.
+Gná reads `gna.yaml` in the working directory, or the file that
+`GNA_CONFIG_FILE` names. Every command reads it, so run them all with the same
+file. Start from [gna.example.yaml](../gna.example.yaml). Accounts,
+subscriptions and tokens are in the database and set with `gna` commands.
 
-| Variable | Default | Meaning |
+| Setting | Default | Meaning |
 |---|---|---|
-| `GNA_DATABASE_URL` | required | A `postgres://` or `postgresql://` address |
-| `GNA_SECRET_KEY` | required | 32 bytes in base64. Make one with `gna key generate` |
-| `GNA_POLL_INTERVAL` | `5m` | How often each subscription is polled. Above `5m` it also raises the [outage threshold](health.md#what-counts-as-an-outage) |
-| `GNA_RELOAD_INTERVAL` | `1m` | How often `serve` reads subscriptions and connectors again |
-| `GNA_RESYNC_SKEW` | `24h` | How far before the last successful poll a [resync](subscriptions.md#when-gmail-no-longer-has-the-history) still reports mail |
-| `GNA_BACKOFF_BASE` | `1s` | The wait after a first failed poll, pull or `watch` registration. It doubles with each further failure |
-| `GNA_BACKOFF_MAX` | `5m` | The longest wait between failed polls, pulls or `watch` registrations |
+| `version` | required | `1`. Gná does not start with another version |
+| `database_url` | required | A `postgres://` or `postgresql://` address |
+| `secret_key` | required | 32 bytes in base64. Make one with `gna key generate` |
+| `poll_interval` | `5m` | How often each subscription is polled. Above `5m` it also raises the [outage threshold](health.md#what-counts-as-an-outage) |
+| `reload_interval` | `1m` | How often `serve` reads subscriptions and connectors again |
+| `resync_skew` | `24h` | How far before the last successful poll a [resync](subscriptions.md#when-gmail-no-longer-has-the-history) still reports mail |
+| `backoff_base` | `1s` | The wait after a first failed poll, pull or `watch` registration. It doubles with each further failure |
+| `backoff_max` | `5m` | The longest wait between failed polls, pulls or `watch` registrations |
+
+Gná replaces `${NAME}` in a value with that environment variable. Keep the
+database address and the key out of the file this way, as the example does. An
+unset variable or an unknown setting is an error.
 
 The durations use Go's format, such as `30s` or `5m`, and must be positive.
 Gná adds up to a fifth to each wait after a failure so that subscriptions do
 not retry together.
 
-Only `gna version`, `gna key generate` and `gna help` run without a database
-and a key.
+Only `gna version`, `gna key generate` and `gna help` run without the file and
+a database.
 
 ## The secret key
 
-`GNA_SECRET_KEY` encrypts the OAuth client secret, the refresh tokens, the
+`secret_key` encrypts the OAuth client secret, the refresh tokens, the
 sink tokens and the Gmail Pub/Sub service account key. Keep it out of the
 database's backups and give it to every `gna` command that uses the database.
 
@@ -47,11 +54,40 @@ Create a PostgreSQL database and set `GNA_DATABASE_URL` to its connection
 URL. The database user needs permission to create and alter tables in the
 target schema. CI tests with PostgreSQL 18.
 
-Every command that opens the database first brings its tables up to date.
-Upgrades only go forward, so back up the database before you run a newer
-version. An older `gna` refuses a database that a newer one has upgraded.
-PostgreSQL waits up to three seconds for each migration lock. If a lock times out,
-retry the command after the blocking transaction finishes.
+[dbmate](https://github.com/amacneil/dbmate) creates the tables and brings them
+up to date. Run it before you start a new version, from a checkout of that
+version or [from its image](#container-image):
+
+```sh
+DATABASE_URL="$GNA_DATABASE_URL" go tool dbmate --migrations-dir migrations --no-dump-schema --migration-lock migrate
+```
+
+If the server has no TLS, add `sslmode=disable` to the address. Without it
+dbmate stops with `SSL is not enabled on the server`, although `gna` connects.
+
+`gna` itself never changes the tables. `gna serve` stops with an error at the
+start when it cannot reach the database or the tables are missing.
+
+### Upgrade from 0.3.0
+
+Upgrade 0.2.0 or older to 0.3.0 first, as described below, and
+[back up the database](#back-up-and-restore).
+
+1. Write `gna.yaml` and move the `GNA_POLL_INTERVAL`, `GNA_RELOAD_INTERVAL`,
+   `GNA_RESYNC_SKEW`, `GNA_BACKOFF_BASE` and `GNA_BACKOFF_MAX` you set into it.
+   Gná no longer reads those variables. Keep the same database and key.
+2. Tell dbmate once that the tables exist. Skip this on a new database:
+
+   ```sh
+   psql "$GNA_DATABASE_URL" -c "CREATE TABLE IF NOT EXISTS schema_migrations (version varchar PRIMARY KEY); INSERT INTO schema_migrations VALUES ('20261231000000') ON CONFLICT DO NOTHING"
+   ```
+
+3. Run dbmate as above, then start the new version. Check it with
+   `gna subscription check` and `gna health`.
+
+The tables stay the same, so 0.3.0 keeps working during the upgrade, and you
+can go back to it on the same database with its old variables. Leave the table
+`schema_migration` in place, because 0.3.0 reads it.
 
 Do not restore that backup to go back from 0.1.1 to 0.1.0. Since 0.1.1 the
 event keys contain the subscription's id, so 0.1.0 would report the mail since
@@ -138,25 +174,32 @@ A stable release `v0.1.0` is tagged `0.1.0`, `0.1` and `latest`; from version
 1 on there is also a tag for the major version. A prerelease gets only its
 full version.
 
-The image runs `/gna` as user 65532. It works with a read-only filesystem.
-Set `GNA_DATABASE_URL` to a PostgreSQL URL reachable from the container.
+The image runs `/gna` as user 65532 and includes `/dbmate` and `/migrations`.
+It works with a read-only filesystem.
+Set `GNA_DATABASE_URL` to a PostgreSQL URL reachable from the container and
+write `gna.yaml` so that user 65532 can read it.
 For an empty database, generate a key and save it for later commands.
 For an existing database, use its original key.
 
 ```sh
 export GNA_SECRET_KEY="$(docker run --rm ghcr.io/progamesigner/gna:latest key generate)"
+docker run --rm --read-only -e DATABASE_URL="$GNA_DATABASE_URL" --entrypoint /dbmate \
+  ghcr.io/progamesigner/gna:latest --migrations-dir /migrations --no-dump-schema --migration-lock migrate
 docker run --rm --read-only -e GNA_DATABASE_URL -e GNA_SECRET_KEY \
+  -e GNA_CONFIG_FILE=/gna.yaml -v "$PWD/gna.yaml:/gna.yaml:ro" \
   ghcr.io/progamesigner/gna:latest status
 ```
 
 ## Kubernetes
 
 `deploy/shadow.yaml` is an example Deployment that runs `gna serve` against
-PostgreSQL with a read-only root filesystem. It does not work as it is. Before
-you apply it:
+PostgreSQL with a read-only root filesystem. Its settings are in a ConfigMap,
+and an init container runs dbmate. It does not work as it is. Before you apply
+it:
 
-- Replace the image, which is a placeholder.
-- Replace the PostgreSQL host in `GNA_DATABASE_URL`, and the namespace if you
+- Replace both images, which are placeholders. Use the same one for both.
+- Replace the PostgreSQL host in `DATABASE_URL` and `GNA_DATABASE_URL`, remove
+  `sslmode=disable` if the server has TLS, and the namespace if you
   do not use `default`.
 - Create a Secret named `gna-shadow` with the keys `GNA_SECRET_KEY` and
   `GNA_DB_PASSWORD_URI`. The second is the database password, percent-encoded

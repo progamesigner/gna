@@ -35,7 +35,7 @@ Identities, slugs and triggers use lowercase letters, digits, `_` and `-`,
 start with a letter or digit, and are at most 64 characters long. Gná does not
 check that the label exists.
 
-`serve` reads the subscriptions again every `GNA_RELOAD_INTERVAL`, one minute
+`serve` reads the subscriptions again every `reload_interval`, one minute
 by default, so it needs no restart after any command on this page.
 
 ## What is reported
@@ -62,7 +62,7 @@ existing message.
 What is not reported: a label being removed, mail being deleted or read, and
 mail that got the label while the subscription was disabled.
 
-Gná polls each subscription every `GNA_POLL_INTERVAL`, five minutes by
+Gná polls each subscription every `poll_interval`, five minutes by
 default. When you configure [Gmail Pub/Sub](#push-notifications-gmail-watch-and-pubsub),
 push notifications wake the account's subscriptions sooner and periodic polling
 stays on as a fallback.
@@ -83,7 +83,7 @@ gna gmail pubsub remove
 ```
 
 `gmail pubsub set` encrypts the service account key in the database and never
-prints it. `serve` picks up changes at the next `GNA_RELOAD_INTERVAL` without a
+prints it. `serve` picks up changes at the next `reload_interval` without a
 restart and listens on no port (it pulls from Pub/Sub outbound).
 
 - `serve` registers and renews one Gmail `watch` per Google connector that has
@@ -103,8 +103,8 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
 - While every subscription of an account is paused, Gná does not renew its
   watch. It still writes the `watch_expiring` and `watch_expired` notices.
 - If Gmail refuses a registration or renewal, `serve` tries again at a later
-  reload. The wait starts at `GNA_BACKOFF_BASE` and doubles up to
-  `GNA_BACKOFF_MAX`, so after you fix the cause it can take that long until the
+  reload. The wait starts at `backoff_base` and doubles up to
+  `backoff_max`, so after you fix the cause it can take that long until the
   next try. Restarting `serve` tries at once. Registration runs beside the
   reloads, but one account at a time: an account that Gmail does not answer for
   can delay the registration of the others by several minutes. It delays no
@@ -122,7 +122,7 @@ restart and listens on no port (it pulls from Pub/Sub outbound).
   answers. Polling still catches the mail.
 - Push notifications are hints only. Gná still reads Gmail history from its
   durable cursor, deduplicates reported messages and keeps polling every
-  `GNA_POLL_INTERVAL` as a fallback. If push stops or misses mail, fallback
+  `poll_interval` as a fallback. If push stops or misses mail, fallback
   polling catches it and records the count of newly caught messages for
   [`gna health`](health.md).
 
@@ -173,7 +173,7 @@ that, Gná resyncs:
 
 1. It lists the label, newest first, and reports the messages it has not
    reported before that arrived after the last successful poll, minus
-   `GNA_RESYNC_SKEW` (24 hours by default).
+   `resync_skew` (24 hours by default).
 2. It stores the events and a fresh cursor.
 3. It writes a `cursor_expired` notice.
 
@@ -292,7 +292,7 @@ When Gná cannot read its own database for a moment, nothing pauses. Running
 subscriptions keep running, and `serve` tries again at the next reload.
 
 A poll that fails for another reason, such as an error from Gmail, is retried
-after `GNA_BACKOFF_BASE`, doubling up to `GNA_BACKOFF_MAX`. The cursor stays
+after `backoff_base`, doubling up to `backoff_max`. The cursor stays
 where it was. These failures appear in the log of `serve` and not in
 `gna notices`. If they last, `gna health` shows them as an
 [outage](health.md).

@@ -5,6 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	pg "github.com/go-jet/jet/v2/postgres"
+
+	"github.com/progamesigner/gna/internal/db/gna/public/table"
 )
 
 // Sink is where one identity's events for one trigger go. Its token is stored
@@ -17,29 +21,33 @@ type Sink struct {
 	UpdatedAt time.Time
 }
 
+func isSink(identity, trigger string) pg.BoolExpression {
+	k := table.Sink
+	return k.Identity.EQ(pg.String(identity)).AND(k.TriggerName.EQ(pg.String(trigger)))
+}
+
 func sinkAAD(identity, trigger string) string { return "sink:" + identity + ":" + trigger }
 
 // PutSink stores (or replaces) the sink for identity and trigger, with its token.
 func (s *Store) PutSink(ctx context.Context, identity, trigger, kind, baseURL, token string) error {
 	now := time.Now()
-	_, err := exec(ctx, s.db, `
-		INSERT INTO sink (identity, trigger_name, kind, base_url, sealed_token, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $6)
-		ON CONFLICT (identity, trigger_name) DO UPDATE SET
-			kind = excluded.kind, base_url = excluded.base_url, sealed_token = excluded.sealed_token,
-			updated_at = excluded.updated_at`,
-		identity, trigger, kind, baseURL, s.box.Seal(sinkAAD(identity, trigger), []byte(token)), now)
+	k := table.Sink
+	_, err := exec(ctx, s.db, k.INSERT(k.Identity, k.TriggerName, k.Kind, k.BaseURL, k.SealedToken, k.CreatedAt, k.UpdatedAt).
+		VALUES(identity, trigger, kind, baseURL, s.box.Seal(sinkAAD(identity, trigger), []byte(token)), now, now).
+		ON_CONFLICT(k.Identity, k.TriggerName).DO_UPDATE(pg.SET(
+		k.Kind.SET(k.EXCLUDED.Kind), k.BaseURL.SET(k.EXCLUDED.BaseURL), k.SealedToken.SET(k.EXCLUDED.SealedToken),
+		k.UpdatedAt.SET(k.EXCLUDED.UpdatedAt))))
 	return err
 }
 
 // SinkToken returns the sink for exactly this identity and trigger, with its token,
 // or ErrNotFound.
 func (s *Store) SinkToken(ctx context.Context, identity, trigger string) (Sink, string, error) {
+	t := table.Sink
 	k := Sink{Identity: identity, Trigger: trigger}
 	var sealed string
-	err := s.db.QueryRowContext(ctx, `SELECT kind, base_url, sealed_token, updated_at
-		FROM sink WHERE identity = $1 AND trigger_name = $2`, identity, trigger,
-	).Scan(&k.Kind, &k.BaseURL, &sealed, &k.UpdatedAt)
+	err := queryRow(ctx, s.db, t.SELECT(t.Kind, t.BaseURL, t.SealedToken, t.UpdatedAt).WHERE(isSink(identity, trigger))).
+		Scan(&k.Kind, &k.BaseURL, &sealed, &k.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return k, "", ErrNotFound
 	}
@@ -52,15 +60,16 @@ func (s *Store) SinkToken(ctx context.Context, identity, trigger string) (Sink, 
 
 // Sinks lists every sink, without tokens, by identity and trigger.
 func (s *Store) Sinks(ctx context.Context) ([]Sink, error) {
+	t := table.Sink
 	return query(ctx, s.db, func(r row) (Sink, error) {
 		var k Sink
 		err := r.Scan(&k.Identity, &k.Trigger, &k.Kind, &k.BaseURL, &k.UpdatedAt)
 		return k, err
-	}, `SELECT identity, trigger_name, kind, base_url, updated_at FROM sink ORDER BY identity, trigger_name`)
+	}, t.SELECT(t.Identity, t.TriggerName, t.Kind, t.BaseURL, t.UpdatedAt).ORDER_BY(t.Identity, t.TriggerName))
 }
 
 func (s *Store) RemoveSink(ctx context.Context, identity, trigger string) error {
-	n, err := exec(ctx, s.db, `DELETE FROM sink WHERE identity = $1 AND trigger_name = $2`, identity, trigger)
+	n, err := exec(ctx, s.db, table.Sink.DELETE().WHERE(isSink(identity, trigger)))
 	if err == nil && n == 0 {
 		err = ErrNotFound
 	}

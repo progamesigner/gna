@@ -102,7 +102,7 @@ and keep their cursors. If you have already authorized the account again when
 Google refuses the old token, the connector stays active with the new one.
 
 Run `gna connector add google` again with the same identity and account. The
-subscriptions resume by themselves within `GNA_RELOAD_INTERVAL` and catch up
+subscriptions resume by themselves within `reload_interval` and catch up
 from their cursors. After a long break Gmail may no longer have the history,
 and then [a resync](subscriptions.md#when-gmail-no-longer-has-the-history)
 decides what is reported.
@@ -123,6 +123,6 @@ This does not end the grant at Google. Do that yourself at
 ## How the secrets are stored
 
 The OAuth client secret, each refresh token and each sink token are encrypted
-with AES-256-GCM under `GNA_SECRET_KEY` before they reach the database. Each
+with AES-256-GCM under the `secret_key` before they reach the database. Each
 value is tied to its own row, so a value copied to another row does not
 decrypt. [Deployment](deployment.md#the-secret-key) covers the key.

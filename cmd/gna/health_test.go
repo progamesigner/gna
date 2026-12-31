@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -356,10 +358,15 @@ func TestAMessageRefusedForAuthorizationIsRevokedAccess(t *testing.T) {
 
 func TestTheOutageThresholdFollowsALongPollInterval(t *testing.T) {
 	t.Setenv("GNA_SECRET_KEY", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	path := filepath.Join(t.TempDir(), "gna.yaml")
+	t.Setenv("GNA_CONFIG_FILE", path)
 	for interval, want := range map[string]time.Duration{"": 10 * time.Minute, "1m": 10 * time.Minute, "30m": time.Hour} {
 		t.Setenv("GNA_DATABASE_URL", storetest.DSN(t))
-		t.Setenv("GNA_POLL_INTERVAL", interval)
-		a, err := open(t.Context())
+		settings := "version: 1\ndatabase_url: ${GNA_DATABASE_URL}\nsecret_key: ${GNA_SECRET_KEY}\npoll_interval: " + interval
+		if err := os.WriteFile(path, []byte(settings), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a, err := open()
 		if err != nil {
 			t.Fatal(err)
 		}

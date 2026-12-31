@@ -1,5 +1,5 @@
 // Package secret encrypts credentials before they reach the database, so a leaked
-// database file or backup does not leak tokens. The key comes from GNA_SECRET_KEY.
+// database file or backup does not leak tokens. The key is the secret_key setting.
 package secret
 
 import (
@@ -30,7 +30,7 @@ func NewKey() string {
 func Open(encoded string) (*Box, error) {
 	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
 	if err != nil || len(key) != 32 {
-		return nil, errors.New("GNA_SECRET_KEY must be 32 bytes in base64 (run `gna key generate`)")
+		return nil, errors.New("the key must be 32 bytes in base64 (run `gna key generate`)")
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {

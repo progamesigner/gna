@@ -7,6 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	pg "github.com/go-jet/jet/v2/postgres"
+
+	"github.com/progamesigner/gna/internal/db/gna/public/table"
 )
 
 const (
@@ -47,8 +51,12 @@ func (w GmailWatch) State(now time.Time, warnBefore time.Duration) string {
 	}
 }
 
-const gmailWatchColumns = `w.connector_id, c.identity, c.account, w.topic, w.label_ids, w.history_id,
-	w.expires_at, w.renewed_at, w.last_error, w.warned_at, w.expired_notified_at`
+func selectGmailWatches() pg.SelectStatement {
+	w, c := table.GmailWatch, table.Connector
+	return pg.SELECT(w.ConnectorID, c.Identity, c.Account, w.Topic, w.LabelIds, w.HistoryID,
+		w.ExpiresAt, w.RenewedAt, w.LastError, w.WarnedAt, w.ExpiredNotifiedAt).
+		FROM(w.INNER_JOIN(c, c.ID.EQ(w.ConnectorID)))
+}
 
 func scanGmailWatch(r row) (GmailWatch, error) {
 	var w GmailWatch
@@ -65,10 +73,7 @@ func scanGmailWatch(r row) (GmailWatch, error) {
 
 // GmailWatch returns the stored watch state for connectorID, or nil when none exists.
 func (s *Store) GmailWatch(ctx context.Context, connectorID int64) (*GmailWatch, error) {
-	w, err := scanGmailWatch(s.db.QueryRowContext(ctx, `
-		SELECT `+gmailWatchColumns+`
-		FROM gmail_watch w JOIN connector c ON c.id = w.connector_id
-		WHERE w.connector_id = $1`, connectorID))
+	w, err := scanGmailWatch(queryRow(ctx, s.db, selectGmailWatches().WHERE(table.GmailWatch.ConnectorID.EQ(pg.Int64(connectorID)))))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -80,11 +85,12 @@ func (s *Store) GmailWatch(ctx context.Context, connectorID int64) (*GmailWatch,
 
 // GmailWatches returns Gmail watch records, filtered by identity unless it is empty.
 func (s *Store) GmailWatches(ctx context.Context, identity string) ([]GmailWatch, error) {
-	return query(ctx, s.db, scanGmailWatch, `
-		SELECT `+gmailWatchColumns+`
-		FROM gmail_watch w JOIN connector c ON c.id = w.connector_id
-		WHERE $1 = '' OR c.identity = $1
-		ORDER BY c.identity, c.account`, identity)
+	c := table.Connector
+	stmt := selectGmailWatches().ORDER_BY(c.Identity, c.Account)
+	if identity != "" {
+		stmt = stmt.WHERE(c.Identity.EQ(pg.String(identity)))
+	}
+	return query(ctx, s.db, scanGmailWatch, stmt)
 }
 
 // SaveGmailWatch records a successful users.watch registration or renewal. If the
@@ -99,10 +105,11 @@ func (s *Store) SaveGmailWatch(ctx context.Context, connectorID int64, topic str
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	w := table.GmailWatch
 	var expires, warned, notified sql.NullTime
 	var lastError string
-	err = tx.QueryRowContext(ctx, `SELECT expires_at, last_error, warned_at, expired_notified_at
-		FROM gmail_watch WHERE connector_id = $1 FOR UPDATE`, connectorID).Scan(&expires, &lastError, &warned, &notified)
+	err = queryRow(ctx, tx, w.SELECT(w.ExpiresAt, w.LastError, w.WarnedAt, w.ExpiredNotifiedAt).
+		WHERE(w.ConnectorID.EQ(pg.Int64(connectorID))).FOR(pg.UPDATE())).Scan(&expires, &lastError, &warned, &notified)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -126,16 +133,15 @@ func (s *Store) SaveGmailWatch(ctx context.Context, connectorID int64, topic str
 	if clearNotices {
 		warned, notified = sql.NullTime{}, sql.NullTime{}
 	}
-	if _, err := exec(ctx, tx, `
-		INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
-			warned_at, expired_notified_at, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $6, $6)
-		ON CONFLICT (connector_id) DO UPDATE SET
-			topic = excluded.topic, label_ids = excluded.label_ids, history_id = excluded.history_id,
-			expires_at = excluded.expires_at, renewed_at = excluded.renewed_at, last_error = '', last_error_at = NULL,
-			warned_at = excluded.warned_at, expired_notified_at = excluded.expired_notified_at,
-			updated_at = excluded.updated_at`,
-		connectorID, topic, string(labelsJSON), historyID, expiresAt, now, warned, notified); err != nil {
+	if _, err := exec(ctx, tx, w.INSERT(w.ConnectorID, w.Topic, w.LabelIds, w.HistoryID, w.ExpiresAt, w.RenewedAt,
+		w.WarnedAt, w.ExpiredNotifiedAt, w.CreatedAt, w.UpdatedAt).
+		VALUES(connectorID, topic, string(labelsJSON), historyID, expiresAt, now, warned, notified, now, now).
+		ON_CONFLICT(w.ConnectorID).DO_UPDATE(pg.SET(
+		w.Topic.SET(w.EXCLUDED.Topic), w.LabelIds.SET(w.EXCLUDED.LabelIds), w.HistoryID.SET(w.EXCLUDED.HistoryID),
+		w.ExpiresAt.SET(w.EXCLUDED.ExpiresAt), w.RenewedAt.SET(w.EXCLUDED.RenewedAt),
+		w.LastError.SET(pg.String("")), w.LastErrorAt.SET(pg.TimestampzExp(pg.NULL)),
+		w.WarnedAt.SET(w.EXCLUDED.WarnedAt), w.ExpiredNotifiedAt.SET(w.EXCLUDED.ExpiredNotifiedAt),
+		w.UpdatedAt.SET(w.EXCLUDED.UpdatedAt)))); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -157,20 +163,17 @@ func (s *Store) RecordGmailWatchError(ctx context.Context, connectorID int64, to
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := exec(ctx, tx, `
-		UPDATE gmail_watch SET topic = $1, label_ids = $2, history_id = '', expires_at = NULL, renewed_at = NULL,
-			warned_at = NULL, expired_notified_at = NULL
-		WHERE connector_id = $3 AND (topic <> $1 OR label_ids <> $2)`,
-		topic, string(labelsJSON), connectorID); err != nil {
+	w := table.GmailWatch
+	labels := pg.StringExp(pg.CAST(pg.String(string(labelsJSON))).AS("jsonb"))
+	if _, err := exec(ctx, tx, w.UPDATE(w.Topic, w.LabelIds, w.HistoryID, w.ExpiresAt, w.RenewedAt, w.WarnedAt, w.ExpiredNotifiedAt).
+		SET(topic, string(labelsJSON), "", nil, nil, nil, nil).
+		WHERE(w.ConnectorID.EQ(pg.Int64(connectorID)).AND(w.Topic.NOT_EQ(pg.String(topic)).OR(w.LabelIds.NOT_EQ(labels))))); err != nil {
 		return err
 	}
-	if _, err := exec(ctx, tx, `
-		INSERT INTO gmail_watch (connector_id, topic, label_ids, history_id, expires_at, renewed_at,
-			last_error, last_error_at, created_at, updated_at)
-		VALUES ($1, $2, $3, '', NULL, NULL, $4, $5, $5, $5)
-		ON CONFLICT (connector_id) DO UPDATE SET
-			last_error = excluded.last_error, last_error_at = excluded.last_error_at, updated_at = excluded.updated_at`,
-		connectorID, topic, string(labelsJSON), clean(errMsg, 500), now); err != nil {
+	if _, err := exec(ctx, tx, w.INSERT(w.ConnectorID, w.Topic, w.LabelIds, w.LastError, w.LastErrorAt, w.CreatedAt, w.UpdatedAt).
+		VALUES(connectorID, topic, string(labelsJSON), clean(errMsg, 500), now, now, now).
+		ON_CONFLICT(w.ConnectorID).DO_UPDATE(pg.SET(w.LastError.SET(w.EXCLUDED.LastError),
+		w.LastErrorAt.SET(w.EXCLUDED.LastErrorAt), w.UpdatedAt.SET(w.EXCLUDED.UpdatedAt)))); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -187,39 +190,36 @@ func (s *Store) NotifyGmailWatch(ctx context.Context, connectorID int64, expecte
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var updated int64
+	w := table.GmailWatch
+	var set pg.UpdateStatement
+	where := w.ConnectorID.EQ(pg.Int64(connectorID))
+	warned := pg.COALESCE(w.WarnedAt, pg.TimestampzT(at))
 	switch kind {
 	case NoticeWatchExpiring:
 		if expectedExpiresAt.IsZero() {
 			return false, errors.New("store: watch_expiring requires non-zero expected expiration")
 		}
-		updated, err = exec(ctx, tx, `
-			UPDATE gmail_watch SET warned_at = $1, updated_at = $1
-			WHERE connector_id = $2 AND expires_at = $3 AND warned_at IS NULL AND expired_notified_at IS NULL`,
-			at, connectorID, expectedExpiresAt)
+		set = w.UPDATE(w.WarnedAt, w.UpdatedAt).SET(at, at)
+		where = where.AND(w.ExpiresAt.EQ(pg.TimestampzT(expectedExpiresAt))).AND(w.WarnedAt.IS_NULL()).AND(w.ExpiredNotifiedAt.IS_NULL())
 	case NoticeWatchExpired:
 		if expectedExpiresAt.IsZero() {
 			return false, errors.New("store: watch_expired requires non-zero expected expiration")
 		}
-		updated, err = exec(ctx, tx, `
-			UPDATE gmail_watch SET expired_notified_at = $1, warned_at = COALESCE(warned_at, $1), updated_at = $1
-			WHERE connector_id = $2 AND expires_at = $3 AND expired_notified_at IS NULL`,
-			at, connectorID, expectedExpiresAt)
+		set = w.UPDATE(w.ExpiredNotifiedAt, w.WarnedAt, w.UpdatedAt).SET(at, warned, at)
+		where = where.AND(w.ExpiresAt.EQ(pg.TimestampzT(expectedExpiresAt))).AND(w.ExpiredNotifiedAt.IS_NULL())
 	case NoticeWatchFailed:
 		if !expectedExpiresAt.IsZero() {
 			return false, errors.New("store: watch_failed requires zero expected expiration")
 		}
-		updated, err = exec(ctx, tx, `
-			UPDATE gmail_watch SET expired_notified_at = $1, warned_at = COALESCE(warned_at, $1), updated_at = $1
-			WHERE connector_id = $2 AND expires_at IS NULL AND expired_notified_at IS NULL`,
-			at, connectorID)
+		set = w.UPDATE(w.ExpiredNotifiedAt, w.WarnedAt, w.UpdatedAt).SET(at, warned, at)
+		where = where.AND(w.ExpiresAt.IS_NULL()).AND(w.ExpiredNotifiedAt.IS_NULL())
 	case NoticePushFailed:
-		updated, err = exec(ctx, tx, `
-			UPDATE gmail_watch SET push_failed_at = $1, updated_at = $1 WHERE connector_id = $2 AND push_failed_at IS NULL`,
-			at, connectorID)
+		set = w.UPDATE(w.PushFailedAt, w.UpdatedAt).SET(at, at)
+		where = where.AND(w.PushFailedAt.IS_NULL())
 	default:
 		return false, fmt.Errorf("store: unsupported watch notice kind %q", kind)
 	}
+	updated, err := exec(ctx, tx, set.WHERE(where))
 	if err != nil {
 		return false, err
 	}
@@ -240,20 +240,21 @@ func (s *Store) NotifyGmailWatch(ctx context.Context, connectorID int64, expecte
 // ClearPushFailed lets the next push failure leave a notice again, for accounts whose
 // last such notice is from before a pull worked.
 func (s *Store) ClearPushFailed(ctx context.Context, workedAt time.Time) error {
-	_, err := exec(ctx, s.db, `UPDATE gmail_watch SET push_failed_at = NULL, updated_at = $1 WHERE push_failed_at < $2`,
-		time.Now(), workedAt)
+	w := table.GmailWatch
+	_, err := exec(ctx, s.db, w.UPDATE(w.PushFailedAt, w.UpdatedAt).SET(nil, time.Now()).WHERE(w.PushFailedAt.LT(pg.TimestampzT(workedAt))))
 	return err
 }
 
 // DeleteGmailWatch removes the stored watch row for connectorID.
 func (s *Store) DeleteGmailWatch(ctx context.Context, connectorID int64) error {
-	_, err := exec(ctx, s.db, `DELETE FROM gmail_watch WHERE connector_id = $1`, connectorID)
+	w := table.GmailWatch
+	_, err := exec(ctx, s.db, w.DELETE().WHERE(w.ConnectorID.EQ(pg.Int64(connectorID))))
 	return err
 }
 
 // DeleteGmailWatches removes every stored watch.
 func (s *Store) DeleteGmailWatches(ctx context.Context) error {
-	_, err := exec(ctx, s.db, `DELETE FROM gmail_watch`)
+	_, err := exec(ctx, s.db, table.GmailWatch.DELETE().WHERE(pg.Bool(true)))
 	return err
 }
 
@@ -263,7 +264,9 @@ func (s *Store) Fallback(ctx context.Context, subscriptionID int64, from, to tim
 }
 
 func fallback(ctx context.Context, db querier, subscriptionID int64, from, to time.Time) (n int, err error) {
-	err = db.QueryRowContext(ctx, `SELECT COALESCE(sum(items), 0) FROM reconcile_catchup
-		WHERE subscription_id = $1 AND recorded_at BETWEEN $2 AND $3`, subscriptionID, from, to).Scan(&n)
+	r := table.ReconcileCatchup
+	err = queryRow(ctx, db, r.SELECT(pg.COALESCE(pg.SUMi(r.Items), pg.Int(0))).
+		WHERE(r.SubscriptionID.EQ(pg.Int64(subscriptionID)).
+			AND(r.RecordedAt.BETWEEN(pg.TimestampzT(from), pg.TimestampzT(to))))).Scan(&n)
 	return n, err
 }

@@ -90,7 +90,7 @@ func TestWrongKeyCannotDecrypt(t *testing.T) {
 	}
 	_ = db.Close()
 	other, _ := secret.Open(secret.NewKey())
-	db, err := store.Open(ctx, dsn, other, storetest.Quiet)
+	db, err := store.Open(dsn, other, storetest.Quiet)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,10 +12,20 @@ import (
 	"strings"
 	"time"
 
+	pg "github.com/go-jet/jet/v2/postgres"
 	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/progamesigner/gna/internal/db/gna/public/table"
 	"github.com/progamesigner/gna/internal/secret"
 	"github.com/progamesigner/gna/internal/subscription"
 )
+
+//go:generate go tool jet -dsn=$DATABASE_URL -path=../db -skip-model -ignore-tables=schema_migrations
+
+func init() {
+	// Resolve tables through the connection's search_path.
+	table.UseSchema("")
+}
 
 var (
 	// ErrNotFound means no row has that key.
@@ -35,18 +45,13 @@ type Store struct {
 	OutageAfter time.Duration
 }
 
-// Open connects to PostgreSQL and brings its schema up to date.
-func Open(ctx context.Context, dsn string, box *secret.Box, log *slog.Logger) (*Store, error) {
+// Open prepares a connection to a database that dbmate has migrated.
+func Open(dsn string, box *secret.Box, log *slog.Logger) (*Store, error) {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, box: box, log: log}
-	if err := s.migrate(ctx); err != nil {
-		_ = s.db.Close()
-		return nil, err
-	}
-	return s, nil
+	return &Store{db: db, box: box, log: log}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -57,18 +62,24 @@ type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-func exec(ctx context.Context, db querier, query string, args ...any) (int64, error) {
-	res, err := db.ExecContext(ctx, query, args...)
+func exec(ctx context.Context, db querier, stmt pg.Statement) (int64, error) {
+	res, err := stmt.ExecContext(ctx, db)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
 }
 
+func queryRow(ctx context.Context, db querier, stmt pg.Statement) *sql.Row {
+	q, args := stmt.Sql()
+	return db.QueryRowContext(ctx, q, args...)
+}
+
 type row interface{ Scan(...any) error }
 
-// query returns every row of a query, read by scan.
-func query[T any](ctx context.Context, db querier, scan func(row) (T, error), q string, args ...any) ([]T, error) {
+// query returns every row of a statement, read by scan.
+func query[T any](ctx context.Context, db querier, scan func(row) (T, error), stmt pg.Statement) ([]T, error) {
+	q, args := stmt.Sql()
 	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -136,10 +147,10 @@ func (s *Store) Cursor(ctx context.Context, subscriptionID int64) (*Cursor, erro
 }
 
 func (s *Store) cursor(ctx context.Context, db querier, subscriptionID int64) (*Cursor, error) {
+	t := table.SubscriptionCursor
 	c := Cursor{SubscriptionID: subscriptionID}
-	err := db.QueryRowContext(ctx,
-		`SELECT spec_hash, position, synced_at FROM subscription_cursor WHERE subscription_id = $1`, subscriptionID,
-	).Scan(&c.SpecHash, &c.Position, &c.SyncedAt)
+	err := queryRow(ctx, db, t.SELECT(t.SpecHash, t.Position, t.SyncedAt).WHERE(t.SubscriptionID.EQ(pg.Int64(subscriptionID)))).
+		Scan(&c.SpecHash, &c.Position, &c.SyncedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -157,13 +168,14 @@ func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subs
 	if err != nil {
 		return err
 	}
-	n, err := exec(ctx, tx, `
-		INSERT INTO subscription_cursor (subscription_id, spec_hash, position, synced_at, created_at, updated_at)
-		SELECT id, $1, $2, $3, $3, $3 FROM subscription WHERE id = $4 AND version = $5 AND status = 'active'
-		ON CONFLICT (subscription_id) DO UPDATE SET
-			spec_hash = excluded.spec_hash, position = excluded.position,
-			synced_at = excluded.synced_at, updated_at = excluded.updated_at`,
-		sub.SpecHash, position, at, sub.ID, sub.Version)
+	c, t, now := table.SubscriptionCursor, table.Subscription, pg.TimestampzT(at)
+	n, err := exec(ctx, tx, c.INSERT(c.SubscriptionID, c.SpecHash, c.Position, c.SyncedAt, c.CreatedAt, c.UpdatedAt).
+		QUERY(t.SELECT(t.ID, pg.String(sub.SpecHash), pg.String(position), now, now, now).
+			WHERE(t.ID.EQ(pg.Int64(sub.ID)).AND(t.Version.EQ(pg.Int(int64(sub.Version)))).
+				AND(t.Status.EQ(pg.String(subscription.StatusActive))))).
+		ON_CONFLICT(c.SubscriptionID).DO_UPDATE(pg.SET(
+		c.SpecHash.SET(c.EXCLUDED.SpecHash), c.Position.SET(c.EXCLUDED.Position),
+		c.SyncedAt.SET(c.EXCLUDED.SyncedAt), c.UpdatedAt.SET(c.EXCLUDED.UpdatedAt))))
 	if err == nil && n == 0 {
 		err = ErrConflict
 	}
@@ -191,10 +203,12 @@ func reported(ctx context.Context, db querier, subscriptionID int64, changes []C
 	for i, c := range changes {
 		ids[i] = c.Item
 	}
+	t := table.ReportedItem
 	found, err := query(ctx, db, func(r row) (id string, err error) {
 		err = r.Scan(&id)
 		return id, err
-	}, `SELECT item_id FROM reported_item WHERE subscription_id = $1 AND item_id = ANY($2)`, subscriptionID, ids)
+	}, t.SELECT(t.ItemID).WHERE(t.SubscriptionID.EQ(pg.Int64(subscriptionID)).
+		AND(t.ItemID.EQ(pg.ANY(pg.StringArray(ids...))))))
 	out := map[string]bool{}
 	for _, id := range found {
 		out[id] = true
@@ -300,31 +314,28 @@ func (s *Store) record(ctx context.Context, sub subscription.Subscription, chang
 	if err != nil {
 		return nil, err
 	}
+	t, reported, catchup := table.Event, table.ReportedItem, table.ReconcileCatchup
 	items := 0
 	for i := range events {
 		e := &events[i]
 		ids := e.ItemIDs
 		items += len(ids)
 		raw, _ := json.Marshal(ids)
-		if err := tx.QueryRowContext(ctx, `
-			INSERT INTO event (subscription_id, trigger_name, account, object_id, item_ids, position,
-				idempotency_key, status, sender, subject, auto_reply, received_at, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13) RETURNING id`,
-			e.SubscriptionID, e.Trigger, e.Account, e.ObjectID, string(raw), e.Position,
-			e.IdempotencyKey, e.Status, e.Sender, e.Subject, e.AutoReply, null(e.ReceivedAt), at,
-		).Scan(&e.ID); err != nil {
+		if err := queryRow(ctx, tx, t.INSERT(t.SubscriptionID, t.TriggerName, t.Account, t.ObjectID, t.ItemIds, t.Position,
+			t.IdempotencyKey, t.Status, t.Sender, t.Subject, t.AutoReply, t.ReceivedAt, t.CreatedAt, t.UpdatedAt).
+			VALUES(e.SubscriptionID, e.Trigger, e.Account, e.ObjectID, string(raw), e.Position,
+				e.IdempotencyKey, e.Status, e.Sender, e.Subject, e.AutoReply, null(e.ReceivedAt), at, at).
+			RETURNING(t.ID)).Scan(&e.ID); err != nil {
 			return nil, err
 		}
-		if _, err := exec(ctx, tx,
-			`INSERT INTO reported_item (subscription_id, event_id, item_id, created_at) SELECT $1, $2, unnest($3::text[]), $4`,
-			sub.ID, e.ID, ids, at); err != nil {
+		if _, err := exec(ctx, tx, reported.INSERT(reported.SubscriptionID, reported.EventID, reported.ItemID, reported.CreatedAt).
+			QUERY(pg.SELECT(pg.Int64(sub.ID), pg.Int64(e.ID), pg.Func("unnest", pg.StringArray(ids...)), pg.TimestampzT(at)))); err != nil {
 			return nil, err
 		}
 	}
 	if fallback && items > 0 {
-		if _, err := exec(ctx, tx,
-			`INSERT INTO reconcile_catchup (subscription_id, items, recorded_at, created_at) VALUES ($1, $2, $3, $3)`,
-			sub.ID, items, at); err != nil {
+		if _, err := exec(ctx, tx, catchup.INSERT(catchup.SubscriptionID, catchup.Items, catchup.RecordedAt, catchup.CreatedAt).
+			VALUES(sub.ID, items, at, at)); err != nil {
 			return nil, err
 		}
 	}
@@ -394,12 +405,12 @@ func idempotencyKey(sub subscription.Subscription, object, newest string) string
 	return fmt.Sprintf("gna:%s:%s:%s:%d:%s:%s", sub.Identity, sub.Source, sub.Slug, sub.ID, object, newest)
 }
 
-func (s *Store) events(ctx context.Context, where string, args ...any) ([]Event, error) {
-	return query(ctx, s.db, scanEvent, `
-		SELECT e.id, e.subscription_id, s.identity, s.slug, s.source, e.account, e.trigger_name, e.object_id,
-			e.item_ids, e.position, e.idempotency_key, e.status, e.attempts, e.last_error, e.created_at,
-			e.sender, e.subject, e.auto_reply, e.received_at, e.permanent_failures, e.next_attempt_at
-		FROM event e JOIN subscription s ON s.id = e.subscription_id WHERE `+where, args...)
+func selectEvents(where pg.BoolExpression) pg.SelectStatement {
+	e, s := table.Event, table.Subscription
+	return pg.SELECT(e.ID, e.SubscriptionID, s.Identity, s.Slug, s.Source, e.Account, e.TriggerName, e.ObjectID,
+		e.ItemIds, e.Position, e.IdempotencyKey, e.Status, e.Attempts, e.LastError, e.CreatedAt,
+		e.Sender, e.Subject, e.AutoReply, e.ReceivedAt, e.PermanentFailures, e.NextAttemptAt).
+		FROM(e.INNER_JOIN(s, s.ID.EQ(e.SubscriptionID))).WHERE(where)
 }
 
 func scanEvent(r row) (Event, error) {
@@ -417,7 +428,8 @@ func scanEvent(r row) (Event, error) {
 }
 
 func (s *Store) Events(ctx context.Context, subscriptionID int64) ([]Event, error) {
-	return s.events(ctx, `e.subscription_id = $1 ORDER BY e.id`, subscriptionID)
+	e := table.Event
+	return query(ctx, s.db, scanEvent, selectEvents(e.SubscriptionID.EQ(pg.Int64(subscriptionID))).ORDER_BY(e.ID))
 }
 
 // EventFilter narrows RecentEvents; empty fields match everything.
@@ -427,51 +439,63 @@ type EventFilter struct {
 
 // RecentEvents returns up to limit events matching f, newest first.
 func (s *Store) RecentEvents(ctx context.Context, f EventFilter, limit int) ([]Event, error) {
-	return s.events(ctx, `($1 = '' OR s.identity = $1) AND ($2 = '' OR s.slug = $2)
-		AND ($3 = '' OR e.status = $3) ORDER BY e.id DESC LIMIT $4`,
-		f.Identity, f.Slug, f.Status, limit)
+	e := table.Event
+	where := ofIdentity(f.Identity)
+	if f.Slug != "" {
+		where = where.AND(table.Subscription.Slug.EQ(pg.String(f.Slug)))
+	}
+	if f.Status != "" {
+		where = where.AND(e.Status.EQ(pg.String(f.Status)))
+	}
+	return query(ctx, s.db, scanEvent, selectEvents(where).ORDER_BY(e.ID.DESC()).LIMIT(int64(limit)))
 }
 
 // EventCounts maps each subscription id to its number of events in each status.
 func (s *Store) EventCounts(ctx context.Context) (map[int64]map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT subscription_id, status, count(*) FROM event GROUP BY subscription_id, status`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	e := table.Event
 	out := map[int64]map[string]int{}
-	for rows.Next() {
+	_, err := query(ctx, s.db, func(r row) (n int, err error) {
 		var id int64
 		var status string
-		var n int
-		if err := rows.Scan(&id, &status, &n); err != nil {
-			return nil, err
+		if err := r.Scan(&id, &status, &n); err != nil {
+			return 0, err
 		}
 		if out[id] == nil {
 			out[id] = map[string]int{}
 		}
 		out[id][status] = n
-	}
-	return out, rows.Err()
+		return n, nil
+	}, e.SELECT(e.SubscriptionID, e.Status, pg.COUNT(pg.STAR)).GROUP_BY(e.SubscriptionID, e.Status))
+	return out, err
 }
 
 func (s *Store) PendingEvents(ctx context.Context, subscriptionID int64, now time.Time) ([]Event, error) {
-	return s.events(ctx, `e.subscription_id = $1 AND e.status = $2
-		AND (e.next_attempt_at IS NULL OR e.next_attempt_at <= $3) ORDER BY e.id`, subscriptionID, StatusPending, now)
+	e := table.Event
+	return query(ctx, s.db, scanEvent, selectEvents(e.SubscriptionID.EQ(pg.Int64(subscriptionID)).
+		AND(e.Status.EQ(pg.String(StatusPending))).
+		AND(e.NextAttemptAt.IS_NULL().OR(e.NextAttemptAt.LT_EQ(pg.TimestampzT(now))))).ORDER_BY(e.ID))
+}
+
+// unsent matches e while it waits for the attempt it was read for.
+func unsent(e Event) pg.BoolExpression {
+	t := table.Event
+	return t.ID.EQ(pg.Int64(e.ID)).AND(t.Status.EQ(pg.String(StatusPending))).AND(t.Attempts.EQ(pg.Int(int64(e.Attempts))))
 }
 
 // Pending says whether an event still waits to be sent; archiving can cancel it meanwhile.
 func (s *Store) Pending(ctx context.Context, e Event) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM event WHERE id = $1 AND status = $2 AND attempts = $3`, e.ID, StatusPending, e.Attempts).Scan(&n)
+	err := queryRow(ctx, s.db, table.Event.SELECT(pg.COUNT(pg.STAR)).WHERE(unsent(e))).Scan(&n)
 	return n > 0, err
 }
 
 // MarkDelivered also counts for an event that was cancelled while it was being sent.
 func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
 	now := time.Now()
-	_, err := exec(ctx, s.db, `UPDATE event SET status = $1, attempts = attempts + 1, last_error = '',
-		next_attempt_at = NULL, delivered_at = $2, updated_at = $2 WHERE id = $3 AND status <> $1`, StatusDelivered, now, id)
+	e := table.Event
+	_, err := exec(ctx, s.db, e.UPDATE(e.Status, e.Attempts, e.LastError, e.NextAttemptAt, e.DeliveredAt, e.UpdatedAt).
+		SET(StatusDelivered, e.Attempts.ADD(pg.Int(1)), "", nil, now, now).
+		WHERE(e.ID.EQ(pg.Int64(id)).AND(e.Status.NOT_EQ(pg.String(StatusDelivered)))))
 	return err
 }
 
@@ -492,9 +516,9 @@ func (s *Store) MarkFailed(ctx context.Context, e Event, cause error, permanent 
 		return err
 	}
 	defer tx.Rollback()
-	n, err := exec(ctx, tx, `UPDATE event SET status = $1, attempts = attempts + 1, last_error = $2,
-		permanent_failures = $3, next_attempt_at = $4, updated_at = $5
-		WHERE id = $6 AND status = $7 AND attempts = $8`, status, clean(cause.Error(), 500), e.PermanentFailures, null(next), now, e.ID, StatusPending, e.Attempts)
+	t := table.Event
+	n, err := exec(ctx, tx, t.UPDATE(t.Status, t.Attempts, t.LastError, t.PermanentFailures, t.NextAttemptAt, t.UpdatedAt).
+		SET(status, t.Attempts.ADD(pg.Int(1)), clean(cause.Error(), 500), e.PermanentFailures, null(next), now).WHERE(unsent(e)))
 	if err != nil || n == 0 {
 		return err
 	}
@@ -519,10 +543,12 @@ func (s *Store) RetryEvent(ctx context.Context, identity string, id int64) error
 		return err
 	}
 	defer tx.Rollback()
+	sub, e := table.Subscription, table.Event
+	failed := e.ID.EQ(pg.Int64(id)).AND(e.Status.EQ(pg.String(StatusFailed)))
 	var subID int64
-	query := `SELECT s.id FROM subscription s JOIN event e ON e.subscription_id = s.id
-		WHERE s.identity = $1 AND s.status <> 'archived' AND e.id = $2 AND e.status = 'failed' FOR NO KEY UPDATE OF s`
-	err = tx.QueryRowContext(ctx, query, identity, id).Scan(&subID)
+	err = queryRow(ctx, tx, pg.SELECT(sub.ID).FROM(sub.INNER_JOIN(e, e.SubscriptionID.EQ(sub.ID))).
+		WHERE(sub.Identity.EQ(pg.String(identity)).AND(notArchived()).AND(failed)).
+		FOR(pg.NO_KEY_UPDATE().OF(sub))).Scan(&subID)
 	missing := errors.New("choose a failed event of this identity on a non-archived subscription")
 	if err == sql.ErrNoRows {
 		return missing
@@ -530,9 +556,8 @@ func (s *Store) RetryEvent(ctx context.Context, identity string, id int64) error
 	if err != nil {
 		return err
 	}
-	n, err := exec(ctx, tx, `UPDATE event SET status = 'pending', permanent_failures = 0,
-		next_attempt_at = NULL, last_error = '', updated_at = $1
-		WHERE id = $2 AND subscription_id = $3 AND status = 'failed'`, time.Now(), id, subID)
+	n, err := exec(ctx, tx, e.UPDATE(e.Status, e.PermanentFailures, e.NextAttemptAt, e.LastError, e.UpdatedAt).
+		SET(StatusPending, 0, nil, "", time.Now()).WHERE(failed.AND(e.SubscriptionID.EQ(pg.Int64(subID)))))
 	if err != nil {
 		return err
 	}
@@ -575,8 +600,9 @@ func (s *Store) Notice(ctx context.Context, n Notice) error {
 }
 
 func (s *Store) insertNotice(ctx context.Context, db querier, n Notice, at time.Time) error {
-	_, err := exec(ctx, db, `INSERT INTO notice (kind, subscription_id, connector_id, detail, created_at) VALUES ($1, $2, $3, $4, $5)`,
-		n.Kind, null(n.SubscriptionID), null(n.ConnectorID), clean(n.Detail, 2000), at)
+	t := table.Notice
+	_, err := exec(ctx, db, t.INSERT(t.Kind, t.SubscriptionID, t.ConnectorID, t.Detail, t.CreatedAt).
+		VALUES(n.Kind, null(n.SubscriptionID), null(n.ConnectorID), clean(n.Detail, 2000), at))
 	return err
 }
 
@@ -585,25 +611,31 @@ func (s *Store) logNotice(n Notice) {
 }
 
 func (s *Store) Notices(ctx context.Context) ([]Notice, error) {
-	return s.notices(ctx, `ORDER BY n.id`)
+	return query(ctx, s.db, scanNotice, selectNotices().ORDER_BY(table.Notice.ID))
 }
 
 // RecentNotices returns up to limit notices, newest first; an empty identity matches all.
 func (s *Store) RecentNotices(ctx context.Context, identity string, limit int) ([]Notice, error) {
-	return s.notices(ctx, `WHERE $1 = '' OR COALESCE(s.identity, c.identity) = $1 ORDER BY n.id DESC LIMIT $2`,
-		identity, limit)
+	stmt := selectNotices().ORDER_BY(table.Notice.ID.DESC()).LIMIT(int64(limit))
+	if identity != "" {
+		stmt = stmt.WHERE(noticeIdentity().EQ(pg.String(identity)))
+	}
+	return query(ctx, s.db, scanNotice, stmt)
 }
 
-func (s *Store) notices(ctx context.Context, tail string, args ...any) ([]Notice, error) {
-	return query(ctx, s.db, func(r row) (Notice, error) {
-		var n Notice
-		err := r.Scan(&n.Kind, &n.SubscriptionID, &n.ConnectorID, &n.Detail, &n.At, &n.Identity, &n.Subject)
-		return n, err
-	}, `
-		SELECT n.kind, COALESCE(n.subscription_id, 0), COALESCE(n.connector_id, 0), n.detail, n.created_at,
-			COALESCE(s.identity, c.identity), COALESCE(s.slug, c.kind || ':' || c.account)
-		FROM notice n
-		LEFT JOIN subscription s ON s.id = n.subscription_id
-		LEFT JOIN connector c ON c.id = n.connector_id
-		`+tail, args...)
+func noticeIdentity() pg.StringExpression {
+	return pg.StringExp(pg.COALESCE(table.Subscription.Identity, table.Connector.Identity))
+}
+
+func selectNotices() pg.SelectStatement {
+	n, s, c := table.Notice, table.Subscription, table.Connector
+	return pg.SELECT(n.Kind, pg.COALESCE(n.SubscriptionID, pg.Int(0)), pg.COALESCE(n.ConnectorID, pg.Int(0)), n.Detail, n.CreatedAt,
+		noticeIdentity(), pg.COALESCE(s.Slug, c.Kind.CONCAT(pg.String(":")).CONCAT(c.Account))).
+		FROM(n.LEFT_JOIN(s, s.ID.EQ(n.SubscriptionID)).LEFT_JOIN(c, c.ID.EQ(n.ConnectorID)))
+}
+
+func scanNotice(r row) (Notice, error) {
+	var n Notice
+	err := r.Scan(&n.Kind, &n.SubscriptionID, &n.ConnectorID, &n.Detail, &n.At, &n.Identity, &n.Subject)
+	return n, err
 }

@@ -35,7 +35,7 @@ appear in `gna notices`.
 
 An outage runs from the last successful poll to the next successful one. Gná
 records one when no poll succeeds for more than 10 minutes, or for more than
-twice `GNA_POLL_INTERVAL` if that is longer. With the default interval, one
+twice `poll_interval` if that is longer. With the default interval, one
 failed poll whose retries succeed within that time is no outage: the next poll
 continues from the cursor and misses nothing.
 
@@ -45,9 +45,9 @@ subscription was disabled, or its label or account changed.
 
 `serve` looks for outages at every reload. With the default settings an outage
 is recorded about 11 minutes after the last successful poll, so within 15
-minutes while `serve` runs. That does not hold with a `GNA_POLL_INTERVAL`
+minutes while `serve` runs. That does not hold with a `poll_interval`
 longer than 5 minutes, since the threshold grows with it, or with a
-`GNA_RELOAD_INTERVAL` of several minutes.
+`reload_interval` of several minutes.
 
 Gná dates everything by the clock of its machine. If that clock was set back
 by more than a minute since the last successful poll, Gná cannot tell how long
@@ -56,8 +56,8 @@ start and length are not reliable, and it can have no length at all. A clock
 that was set forward makes a gap look longer than it was.
 
 While `serve` is stopped nothing can record the outage, so `gna health` works
-it out from the last successful poll. It uses the `GNA_POLL_INTERVAL` of its
-own environment for that, so give it the same value as `serve`. The record is
+it out from the last successful poll. It uses `poll_interval` from the settings
+file for that, so run it with the same file as `serve`. The record is
 written when `serve` starts again. An outage that is open when `serve` stops
 stays the same record after a restart.
 

@@ -1,5 +1,18 @@
 # Gná in Shadow mode: it records events and sends nothing until a sink is set.
 # Subscriptions live in the database: kubectl exec -it deploy/gna-shadow -- /gna subscription add …
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: default
+  name: gna-shadow
+data:
+  gna.yaml: |
+    version: 1
+    database_url: ${GNA_DATABASE_URL}
+    secret_key: ${GNA_SECRET_KEY}
+    poll_interval: 5m
+    reload_interval: 1m
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -24,10 +37,11 @@ spec:
         runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
-      containers:
-        - name: gna
+      initContainers:
+        - name: migrate
           image: registry.example.invalid/gna:replace-with-verified-digest
-          args: ["serve"]
+          command: ["/dbmate"]
+          args: ["--migrations-dir", "/migrations", "--no-dump-schema", "--migration-lock", "migrate"]
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -40,14 +54,37 @@ spec:
                 secretKeyRef:
                   name: gna-shadow
                   key: GNA_DB_PASSWORD_URI
+            - name: DATABASE_URL
+              value: "postgresql://gna:$(GNA_DB_PASSWORD_URI)@postgresql.default.svc.cluster.local:5432/gna?sslmode=disable"
+      containers:
+        - name: gna
+          image: registry.example.invalid/gna:replace-with-verified-digest
+          args: ["serve"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: GNA_CONFIG_FILE
+              value: /config/gna.yaml
+            - name: GNA_DB_PASSWORD_URI
+              valueFrom:
+                secretKeyRef:
+                  name: gna-shadow
+                  key: GNA_DB_PASSWORD_URI
             - name: GNA_DATABASE_URL
-              value: "postgresql://gna:$(GNA_DB_PASSWORD_URI)@postgresql.default.svc.cluster.local:5432/gna"
+              value: "postgresql://gna:$(GNA_DB_PASSWORD_URI)@postgresql.default.svc.cluster.local:5432/gna?sslmode=disable"
             - name: GNA_SECRET_KEY
               valueFrom:
                 secretKeyRef:
                   name: gna-shadow
                   key: GNA_SECRET_KEY
-            - name: GNA_POLL_INTERVAL
-              value: 5m
-            - name: GNA_RELOAD_INTERVAL
-              value: 1m
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: gna-shadow

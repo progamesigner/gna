@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"time"
 
+	pg "github.com/go-jet/jet/v2/postgres"
+
+	"github.com/progamesigner/gna/internal/db/gna/public/table"
 	"github.com/progamesigner/gna/internal/subscription"
 )
 
@@ -69,25 +72,35 @@ func (s *Store) CreateSubscription(ctx context.Context, r SubscriptionRecord) (S
 		return SubscriptionRecord{}, err
 	}
 	now := time.Now()
+	t := table.Subscription
 	var id int64
-	err := s.db.QueryRowContext(ctx, `
-		INSERT INTO subscription (identity, slug, connector_id, source, spec, spec_version, route_config, status,
-			managed_by, source_ref, version, archived_at, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, NULL, $11, $11) RETURNING id`,
-		r.Identity, r.Slug, r.ConnectorID, r.Source, string(r.Spec), r.SpecVersion, string(r.RouteConfig), r.Status,
-		r.ManagedBy, null(r.SourceRef), now).Scan(&id)
+	err := queryRow(ctx, s.db, t.INSERT(t.Identity, t.Slug, t.ConnectorID, t.Source, t.Spec, t.SpecVersion, t.RouteConfig, t.Status,
+		t.ManagedBy, t.SourceRef, t.CreatedAt, t.UpdatedAt).
+		VALUES(r.Identity, r.Slug, r.ConnectorID, r.Source, string(r.Spec), r.SpecVersion, string(r.RouteConfig), r.Status,
+			r.ManagedBy, null(r.SourceRef), now, now).RETURNING(t.ID)).Scan(&id)
 	if err != nil {
 		return SubscriptionRecord{}, err
 	}
 	return s.SubscriptionByID(ctx, id)
 }
 
-const subscriptionColumns = `s.id, s.identity, s.slug, s.connector_id, c.kind, c.account, s.source, s.spec, s.spec_version,
-	s.route_config, s.status, s.managed_by, COALESCE(s.source_ref, ''), s.version, s.archived_at, s.updated_at, s.tracked_since`
+// ofIdentity matches the subscriptions of one identity, or all when it is empty.
+func ofIdentity(identity string) pg.BoolExpression {
+	if identity == "" {
+		return pg.Bool(true)
+	}
+	return table.Subscription.Identity.EQ(pg.String(identity))
+}
 
-func (s *Store) subscriptions(ctx context.Context, db querier, where string, args ...any) ([]SubscriptionRecord, error) {
-	return query(ctx, db, scanSubscription, `SELECT `+subscriptionColumns+`
-		FROM subscription s JOIN connector c ON c.id = s.connector_id WHERE `+where, args...)
+func notArchived() pg.BoolExpression {
+	return table.Subscription.Status.NOT_EQ(pg.String(subscription.StatusArchived))
+}
+
+func subscriptions(ctx context.Context, db querier, where pg.BoolExpression) ([]SubscriptionRecord, error) {
+	s, c := table.Subscription, table.Connector
+	return query(ctx, db, scanSubscription, pg.SELECT(s.ID, s.Identity, s.Slug, s.ConnectorID, c.Kind, c.Account, s.Source, s.Spec, s.SpecVersion,
+		s.RouteConfig, s.Status, s.ManagedBy, pg.COALESCE(s.SourceRef, pg.String("")), s.Version, s.ArchivedAt, s.UpdatedAt, s.TrackedSince).
+		FROM(s.INNER_JOIN(c, c.ID.EQ(s.ConnectorID))).WHERE(where).ORDER_BY(s.Identity, s.Slug, s.ID))
 }
 
 func scanSubscription(row row) (SubscriptionRecord, error) {
@@ -103,8 +116,8 @@ func scanSubscription(row row) (SubscriptionRecord, error) {
 	return r, err
 }
 
-func (s *Store) one(ctx context.Context, where string, args ...any) (SubscriptionRecord, error) {
-	all, err := s.subscriptions(ctx, s.db, where, args...)
+func (s *Store) one(ctx context.Context, where pg.BoolExpression) (SubscriptionRecord, error) {
+	all, err := subscriptions(ctx, s.db, where)
 	if err != nil {
 		return SubscriptionRecord{}, err
 	}
@@ -115,19 +128,26 @@ func (s *Store) one(ctx context.Context, where string, args ...any) (Subscriptio
 }
 
 func (s *Store) SubscriptionByID(ctx context.Context, id int64) (SubscriptionRecord, error) {
-	return s.one(ctx, `s.id = $1`, id)
+	return s.one(ctx, table.Subscription.ID.EQ(pg.Int64(id)))
 }
 
 // SubscriptionBySlug returns identity's unarchived subscription named slug.
 func (s *Store) SubscriptionBySlug(ctx context.Context, identity, slug string) (SubscriptionRecord, error) {
-	return s.one(ctx, `s.identity = $1 AND s.slug = $2 AND s.status <> 'archived'`, identity, slug)
+	t := table.Subscription
+	return s.one(ctx, t.Identity.EQ(pg.String(identity)).AND(t.Slug.EQ(pg.String(slug))).AND(notArchived()))
 }
 
 // Subscriptions lists subscriptions in the given statuses (all when none), by identity and slug.
 func (s *Store) Subscriptions(ctx context.Context, identity string, statuses ...string) ([]SubscriptionRecord, error) {
-	return s.subscriptions(ctx, s.db, `($1 = '' OR s.identity = $1)
-		AND (COALESCE(cardinality($2::text[]), 0) = 0 OR s.status = ANY($2))
-		ORDER BY s.identity, s.slug, s.id`, identity, statuses)
+	where := ofIdentity(identity)
+	if len(statuses) > 0 {
+		var in []pg.Expression
+		for _, status := range statuses {
+			in = append(in, pg.String(status))
+		}
+		where = where.AND(table.Subscription.Status.IN(in...))
+	}
+	return subscriptions(ctx, s.db, where)
 }
 
 // UpdateSubscription writes r's connector, spec, route and status if the row is still
@@ -140,8 +160,10 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 		return SubscriptionRecord{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	t, e, c := table.Subscription, table.Event, table.SubscriptionCursor
+	id := pg.Int64(r.ID)
 	var was string
-	err = tx.QueryRowContext(ctx, `SELECT status FROM subscription WHERE id = $1`, r.ID).Scan(&was)
+	err = queryRow(ctx, tx, t.SELECT(t.Status).WHERE(t.ID.EQ(id))).Scan(&was)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SubscriptionRecord{}, ErrNotFound
 	}
@@ -153,11 +175,9 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 	if r.Status == subscription.StatusArchived {
 		archived = now
 	}
-	n, err := exec(ctx, tx, `
-		UPDATE subscription SET connector_id = $1, spec = $2, spec_version = $3, route_config = $4, status = $5,
-			archived_at = $6, version = version + 1, updated_at = $7
-		WHERE id = $8 AND version = $9 AND status <> 'archived'`,
-		r.ConnectorID, string(r.Spec), r.SpecVersion, string(r.RouteConfig), r.Status, archived, now, r.ID, r.Version)
+	n, err := exec(ctx, tx, t.UPDATE(t.ConnectorID, t.Spec, t.SpecVersion, t.RouteConfig, t.Status, t.ArchivedAt, t.Version, t.UpdatedAt).
+		SET(r.ConnectorID, string(r.Spec), r.SpecVersion, string(r.RouteConfig), r.Status, archived, t.Version.ADD(pg.Int(1)), now).
+		WHERE(t.ID.EQ(id).AND(t.Version.EQ(pg.Int(int64(r.Version)))).AND(notArchived())))
 	if err != nil {
 		return SubscriptionRecord{}, err
 	}
@@ -165,8 +185,9 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 		return SubscriptionRecord{}, ErrConflict
 	}
 	if r.Status == subscription.StatusArchived {
-		if _, err := exec(ctx, tx, `UPDATE event SET next_attempt_at = NULL, status = $1, last_error = $2, updated_at = $3 WHERE subscription_id = $4 AND status = $5`,
-			StatusShadow, "cancelled: the subscription was archived", now, r.ID, StatusPending); err != nil {
+		if _, err := exec(ctx, tx, e.UPDATE(e.NextAttemptAt, e.Status, e.LastError, e.UpdatedAt).
+			SET(nil, StatusShadow, "cancelled: the subscription was archived", now).
+			WHERE(e.SubscriptionID.EQ(id).AND(e.Status.EQ(pg.String(StatusPending))))); err != nil {
 			return SubscriptionRecord{}, err
 		}
 	}
@@ -176,7 +197,7 @@ func (s *Store) UpdateSubscription(ctx context.Context, r SubscriptionRecord) (S
 		}
 	}
 	if r.Status != subscription.StatusActive || was != subscription.StatusActive {
-		if _, err := exec(ctx, tx, `DELETE FROM subscription_cursor WHERE subscription_id = $1`, r.ID); err != nil {
+		if _, err := exec(ctx, tx, c.DELETE().WHERE(c.SubscriptionID.EQ(id))); err != nil {
 			return SubscriptionRecord{}, err
 		}
 	}
