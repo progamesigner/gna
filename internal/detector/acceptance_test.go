@@ -120,6 +120,32 @@ func TestBaselineReportsNoExistingMail(t *testing.T) {
 	}
 }
 
+// slowSource lets something happen after the detector read its cursor.
+type slowSource struct {
+	source.Source
+	meanwhile func()
+}
+
+func (s slowSource) Observe(ctx context.Context, sub subscription.Subscription, c *store.Cursor) (source.Result, error) {
+	s.meanwhile()
+	return s.Source.Observe(ctx, sub, c)
+}
+
+func TestMailBetweenTwoBaselinesIsReported(t *testing.T) {
+	e := newEnv(t)
+	var id string
+	other := *e.d
+	other.Sources = map[string]source.Source{"gmail": slowSource{e.d.Sources["gmail"], func() {
+		e.tick(baseline)
+		id = e.gmail.Add("t-1", []string{label}, time.Time{})
+	}}}
+	_, err := other.Tick(e.ctx, e.sub)
+	e.d.Tick(e.ctx, e.sub)
+	if got := e.messageIDs(); !errors.Is(err, store.ErrConflict) || !slices.Equal(got, []string{id}) {
+		t.Fatalf("second baseline = %v, then reported %v, want %s", err, got, id)
+	}
+}
+
 func TestOnlyTheSubscribedLabelIsReported(t *testing.T) {
 	e := newEnv(t)
 	e.tick(baseline)
@@ -240,7 +266,7 @@ func TestReplayedHistoryRangeReportsNothing(t *testing.T) {
 	e.tick(events(2))
 
 	// A crash before the cursor advanced: the same range is read again.
-	if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now()); err != nil {
+	if _, err := e.db.Record(e.ctx, e.sub, nil, c.Position, time.Now(), store.StatusShadow); err != nil {
 		t.Fatal(err)
 	}
 	e.tick(events(0))
@@ -485,7 +511,7 @@ func TestResyncCountsNewItemsOnce(t *testing.T) {
 	e.useHuginn(sink)
 	e.tick(events(0))
 	check(position, 2)
-	if err := e.db.PutCursor(e.ctx, e.sub, before.Position, time.Now()); err != nil {
+	if _, err := e.db.Record(e.ctx, e.sub, nil, before.Position, time.Now(), store.StatusShadow); err != nil {
 		t.Fatal(err)
 	}
 	e.tick(events(0))

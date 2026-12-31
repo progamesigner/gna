@@ -337,7 +337,7 @@ func TestEnablingSinkNeverSendsShadowItemsOnReplay(t *testing.T) {
 	}
 
 	// Replay the Shadow message in the same poll as a fresh reply.
-	if err := e.db.PutCursor(e.ctx, e.sub, start.Position, time.Now()); err != nil {
+	if _, err := e.db.Record(e.ctx, e.sub, nil, start.Position, time.Now(), store.StatusShadow); err != nil {
 		t.Fatal(err)
 	}
 	reply := e.gmail.Add("thread-a", []string{label}, time.Time{})

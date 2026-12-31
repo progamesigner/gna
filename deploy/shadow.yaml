@@ -20,8 +20,6 @@ metadata:
   name: gna-shadow
 spec:
   replicas: 0
-  strategy:
-    type: Recreate
   selector:
     matchLabels:
       app: gna-shadow

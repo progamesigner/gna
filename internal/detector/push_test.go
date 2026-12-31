@@ -101,7 +101,7 @@ func TestPushHintVersusFallbackCatchupCount(t *testing.T) {
 	if out, err := w.TickNow(e.ctx); err != nil || out.Events != 0 {
 		t.Fatalf("idle fallback tick = %+v, %v", out, err)
 	}
-	if err := e.db.PutCursor(e.ctx, e.sub, before.Position, time.Now()); err != nil {
+	if _, err := e.db.Record(e.ctx, e.sub, nil, before.Position, time.Now(), store.StatusShadow); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := w.TickNow(e.ctx); err != nil || out.Events != 0 {

@@ -160,7 +160,7 @@ func (s *Store) cursor(ctx context.Context, db querier, subscriptionID int64) (*
 // putCursor returns ErrConflict when sub is no longer active or changed since it was read,
 // so a worker that has not been reloaded yet cannot bring a cleared cursor back. It also
 // ends the outage this sync ends; losses are what kept the old cursor from catching up.
-func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subscription, position string, at time.Time, losses []Loss, items int) error {
+func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subscription, position string, at time.Time, baseline bool, losses []Loss, items int) error {
 	if err := lockSubscription(ctx, tx, sub.ID); err != nil {
 		return err
 	}
@@ -169,13 +169,17 @@ func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subs
 		return err
 	}
 	c, t, now := table.SubscriptionCursor, table.Subscription, pg.TimestampzT(at)
+	replace := pg.Bool(true)
+	if baseline {
+		replace = c.SpecHash.NOT_EQ(c.EXCLUDED.SpecHash)
+	}
 	n, err := exec(ctx, tx, c.INSERT(c.SubscriptionID, c.SpecHash, c.Position, c.SyncedAt, c.CreatedAt, c.UpdatedAt).
 		QUERY(t.SELECT(t.ID, pg.String(sub.SpecHash), pg.String(position), now, now, now).
 			WHERE(t.ID.EQ(pg.Int64(sub.ID)).AND(t.Version.EQ(pg.Int(int64(sub.Version)))).
 				AND(t.Status.EQ(pg.String(subscription.StatusActive))))).
 		ON_CONFLICT(c.SubscriptionID).DO_UPDATE(pg.SET(
 		c.SpecHash.SET(c.EXCLUDED.SpecHash), c.Position.SET(c.EXCLUDED.Position),
-		c.SyncedAt.SET(c.EXCLUDED.SyncedAt), c.UpdatedAt.SET(c.EXCLUDED.UpdatedAt))))
+		c.SyncedAt.SET(c.EXCLUDED.SyncedAt), c.UpdatedAt.SET(c.EXCLUDED.UpdatedAt)).WHERE(replace)))
 	if err == nil && n == 0 {
 		err = ErrConflict
 	}
@@ -185,13 +189,15 @@ func (s *Store) putCursor(ctx context.Context, tx *sql.Tx, sub subscription.Subs
 	return s.endOutage(ctx, tx, sub, prev, at, losses, items)
 }
 
+// PutCursor stores a baseline. It returns ErrConflict when another process stored one first,
+// because replacing that cursor would skip the mail in between.
 func (s *Store) PutCursor(ctx context.Context, sub subscription.Subscription, position string, at time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.putCursor(ctx, tx, sub, position, at, nil, 0); err != nil {
+	if err := s.putCursor(ctx, tx, sub, position, at, true, nil, 0); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -339,7 +345,7 @@ func (s *Store) record(ctx context.Context, sub subscription.Subscription, chang
 			return nil, err
 		}
 	}
-	if err := s.putCursor(ctx, tx, sub, position, at, losses, items); err != nil {
+	if err := s.putCursor(ctx, tx, sub, position, at, false, losses, items); err != nil {
 		return nil, err
 	}
 	return events, tx.Commit()

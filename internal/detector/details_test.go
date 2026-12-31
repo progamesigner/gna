@@ -90,7 +90,7 @@ func TestUnreadableHeadersDelayAnEventOnlyUntilTheOutageThreshold(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(-store.DefaultOutageAfter)); err != nil {
+	if _, err := e.db.Record(e.ctx, e.sub, nil, c.Position, time.Now().Add(-store.DefaultOutageAfter), store.StatusShadow); err != nil {
 		t.Fatal(err)
 	}
 	e.tick(events(1))
@@ -141,7 +141,7 @@ func TestAnUnauthorizedMessageReadKeepsTheEventForLater(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(-time.Hour)); err != nil {
+	if _, err := e.db.Record(e.ctx, e.sub, nil, c.Position, time.Now().Add(-time.Hour), store.StatusShadow); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.d.Tick(e.ctx, e.sub); err == nil || len(e.events()) != 0 {
@@ -210,7 +210,7 @@ func TestAResyncAfterTheClockWentBackPromisesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.db.PutCursor(e.ctx, e.sub, c.Position, time.Now().Add(3*time.Hour)); err != nil {
+	if _, err := e.db.Record(e.ctx, e.sub, nil, c.Position, time.Now().Add(3*time.Hour), store.StatusShadow); err != nil {
 		t.Fatal(err)
 	}
 	e.gmail.Add("t", []string{label}, time.Time{})
