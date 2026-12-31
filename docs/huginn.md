@@ -89,20 +89,27 @@ address where Huginn itself answers. Gná records each attempt and the last erro
 `gna events`. Each retry uses the same `Idempotency-Key` so Huginn can recognize
 an event it already accepted if its answer was lost.
 
-After a failed attempt, Gná waits one minute before the next try. The delay
-doubles with each attempt up to one hour and survives restarts. Gná reads Gmail
+After a failed attempt, Gná waits at least one minute before the next try. The
+delay doubles with each attempt up to one hour and survives restarts. Gná only
+sends during a poll, so once Huginn is back, an event still waits for the first
+poll after its delay. Gná reads Gmail
 first, then tries each event due at that poll once. Newer events can arrive
 before an older event whose retry is still pending.
 
-If Huginn gives no answer within 60 seconds or returns 408, 429 or a 5xx
-response, Gná keeps retrying without a limit. No answer, 429, 502, 503 and
-504 also end that trigger's turn for this poll. Other responses let Gná try
-the next event. Redirects and unexpected success codes keep the event pending.
+If Huginn gives no answer within 60 seconds or returns 401, 403, 404, 408, 429
+or a 5xx response, Gná keeps retrying without a limit. No answer, 401, 403,
+404, 429, 502, 503 and 504 also end that trigger's turn for this poll. Other
+responses let Gná try the next event. Redirects and unexpected success codes
+keep the event pending.
 
-After three 4xx responses other than 408 and 429, Gná stops retrying the
-event, marks it `failed` and writes a `delivery_failed` notice. Check the
-trigger, address and token. Once you have fixed the cause, use the event ID
-from the list to queue it again.
+When an event is still pending after seven failed attempts, usually after a bit
+more than an hour, Gná writes one `delivery_failed` notice with the number of
+attempts and the last error. Until the subscription delivers an event again,
+its other events add no such notice. Check the trigger, address and token. The events go out by themselves once Huginn accepts them.
+
+After three other 4xx responses, Gná stops retrying the event, marks it
+`failed` and writes a `delivery_failed` notice. Once you have fixed the cause,
+use the event ID from the list to queue it again.
 
 ```sh
 gna events --identity personal --status failed

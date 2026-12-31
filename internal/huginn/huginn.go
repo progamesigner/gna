@@ -124,7 +124,8 @@ func (s *Sink) Deliver(ctx context.Context, e store.Event) error {
 	switch res.StatusCode {
 	case http.StatusAccepted:
 		return nil
-	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, // fixing the sink or trigger helps
+		http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return fmt.Errorf("huginn: HTTP %d: %w", res.StatusCode, detector.ErrUnavailable)
 	}
 	if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout {

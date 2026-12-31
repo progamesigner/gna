@@ -539,8 +539,13 @@ func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
 	return err
 }
 
-const permanentFailureLimit = 3
+const (
+	permanentFailureLimit = 3
+	// undeliveredAttempts is how many failed attempts, with their delays, take about an hour.
+	undeliveredAttempts = 6
+)
 
+// MarkFailed tells of an undelivered event once, and of no other until the next delivery.
 func (s *Store) MarkFailed(ctx context.Context, e Event, cause error, permanent bool, now time.Time) error {
 	if permanent {
 		e.PermanentFailures++
@@ -562,19 +567,20 @@ func (s *Store) MarkFailed(ctx context.Context, e Event, cause error, permanent 
 	if err != nil || n == 0 {
 		return err
 	}
-	if status != StatusFailed {
-		return tx.Commit()
-	}
 	notice := Notice{Kind: NoticeDeliveryFailed, SubscriptionID: e.SubscriptionID,
 		Detail: fmt.Sprintf("Event %d failed. Check the sink, then run gna events retry --identity %s --id %d", e.ID, e.Identity, e.ID)}
-	if err := s.insertNotice(ctx, tx, notice, now); err != nil {
-		return err
+	told := pg.Bool(false)
+	if status != StatusFailed {
+		if e.Attempts < undeliveredAttempts {
+			return tx.Commit()
+		}
+		about := fmt.Sprintf("Huginn has not accepted event %d ", e.ID)
+		notice.Detail = fmt.Sprintf("%safter %d attempts. Gná keeps trying; check the sink: %v", about, e.Attempts+1, cause)
+		n := table.Notice
+		told = n.Detail.LIKE(pg.String(about + "%")).OR(n.Detail.LIKE(pg.String("Huginn has not accepted %")).AND(pg.NOT(pg.EXISTS(
+			t.SELECT(t.ID).WHERE(t.SubscriptionID.EQ(n.SubscriptionID).AND(t.DeliveredAt.GT(n.CreatedAt)))))))
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.logNotice(notice)
-	return nil
+	return s.commitNoticeOnce(ctx, tx, notice, told, now)
 }
 
 func (s *Store) RetryEvent(ctx context.Context, identity string, id int64) error {

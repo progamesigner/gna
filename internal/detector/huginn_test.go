@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -384,14 +385,14 @@ func TestDeliveryFailureBudget(t *testing.T) {
 	e.d.DeliveryClock = func() time.Time { return now }
 	e.tick(baseline)
 	e.pend("a")
-	for i, status := range []int{408, 429, 500, 503, 502, 504, 500, 500, 500, 500, 400, 401, 404} {
+	for i, status := range []int{408, 429, 500, 503, 502, 504, 401, 403, 404, 500, 400, 409, 422} {
 		h.set(status)
 		e.tick(events(0))
 		got := e.events()[0]
 		if got.Attempts != i+1 {
 			t.Fatalf("attempt %d: %+v", i+1, got)
 		}
-		if status == 404 {
+		if status == 422 {
 			break
 		}
 		due := now.Add(min(time.Minute<<i, time.Hour))
@@ -410,7 +411,7 @@ func TestDeliveryFailureBudget(t *testing.T) {
 	e.tick(events(0))
 	ev := e.events()[0]
 	ns, err := e.db.Notices(e.ctx)
-	if err != nil || len(ns) != 1 || ns[0].Kind != "delivery_failed" || ns[0].Identity != e.sub.Identity || ev.Status != "failed" || !ev.NextAttemptAt.IsZero() {
+	if err != nil || len(ns) != 2 || ns[1].Kind != "delivery_failed" || ns[1].Identity != e.sub.Identity || ev.Status != "failed" || !ev.NextAttemptAt.IsZero() {
 		t.Fatalf("event %+v notices %+v err %v", ev, ns, err)
 	}
 	if err := e.db.RetryEvent(e.ctx, e.sub.Identity, ev.ID); err != nil {
@@ -419,5 +420,40 @@ func TestDeliveryFailureBudget(t *testing.T) {
 	e.tick(events(0))
 	if got := e.events()[0]; got.Status != "delivered" || got.PermanentFailures != 0 || got.Attempts != 14 || h.requests()[13].key != h.requests()[0].key {
 		t.Fatalf("retry: %+v", got)
+	}
+}
+
+// While Huginn accepts nothing, a subscription leaves one notice, not one per event.
+func TestEachHuginnOutageLeavesOneNotice(t *testing.T) {
+	e := newEnv(t)
+	h := newFakeHuginn(t)
+	e.useHuginn(h)
+	e.tick(baseline)
+	now := time.Now().Add(-12 * time.Hour)
+	e.d.DeliveryClock = func() time.Time { return now }
+	for outage, status := range []int{404, 500} {
+		h.set(status)
+		e.pend(strconv.Itoa(outage)+"a", strconv.Itoa(outage)+"b", strconv.Itoa(outage)+"c")
+		for minute := 0; minute <= 240; minute += 5 {
+			e.tick(events(0))
+			want := outage
+			if minute > 85 {
+				want++
+			}
+			if ns, err := e.db.Notices(e.ctx); err != nil || minute <= 60 && len(ns) != outage || minute > 85 && len(ns) != want {
+				t.Fatalf("outage %d, minute %d: notices = %+v, %v", outage, minute, ns, err)
+			}
+			now = now.Add(5 * time.Minute)
+		}
+		h.set(http.StatusAccepted)
+		now = now.Add(time.Hour)
+		e.tick(events(0))
+		for _, ev := range e.events() {
+			if ev.Status != store.StatusDelivered {
+				t.Fatalf("after recovery: %+v", ev)
+			}
+		}
+		// Deliveries are dated by the real clock; the next outage has to come after them.
+		now = time.Now().Add(time.Hour)
 	}
 }

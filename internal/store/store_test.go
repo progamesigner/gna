@@ -490,3 +490,45 @@ func TestSilentDatabaseFails(t *testing.T) {
 		t.Fatal("waited past the limit", time.Since(start), err)
 	}
 }
+
+// An older version may have made the attempt that first calls for a notice, and left none.
+func TestUndeliveredEventsLeaveOneNotice(t *testing.T) {
+	dsn := storetest.DSN(t)
+	ctx := t.Context()
+	db := storetest.Open(t, dsn)
+	sub := storetest.Subscription(t, db, "personal", "billing", "me@example.com", "L", "t")
+	if _, err := db.Record(ctx, sub, []store.Change{{Item: "a", Object: "a"}, {Item: "b", Object: "b"}}, "1", time.Now(), store.StatusPending); err != nil {
+		t.Fatal(err)
+	}
+	execWatchSQL(t, dsn, `UPDATE event SET attempts = 8`)
+	fail := func(i int) error {
+		ev, err := db.Events(ctx, sub.ID)
+		if err != nil {
+			return err
+		}
+		return db.MarkFailed(ctx, ev[i], errors.New("huginn: HTTP 401"), false, time.Now())
+	}
+	want := func(n int) {
+		t.Helper()
+		if ns, err := db.Notices(ctx); err != nil || len(ns) != n {
+			t.Fatalf("notices = %+v, %v; want %d", ns, err, n)
+		}
+	}
+	if err := errors.Join(fail(0), fail(1)); err != nil {
+		t.Fatal(err)
+	}
+	want(1)
+
+	// A delivery ends the outage. Each event still stuck is news once, not at every attempt.
+	c, err := db.Record(ctx, sub, []store.Change{{Item: "c", Object: "c"}}, "2", time.Now(), store.StatusPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		execWatchSQL(t, dsn, `UPDATE event SET status = 'pending', delivered_at = NULL WHERE object_id = 'c'`)
+		if err := errors.Join(db.MarkDelivered(ctx, c[0].ID), fail(0), fail(1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want(2)
+}

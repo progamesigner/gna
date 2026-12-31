@@ -51,7 +51,7 @@ func objects(rs []received) []string {
 
 // An overloaded Huginn costs a tick one request, sent only after Gmail was read.
 func TestUnavailableSinkCostsOneRequestAfterDetection(t *testing.T) {
-	for _, status := range []int{http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			e := newEnv(t)
 			h := newFakeHuginn(t)
