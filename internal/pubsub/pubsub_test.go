@@ -590,6 +590,9 @@ func TestUnansweredPullsDoNotHideAFailure(t *testing.T) {
 	arrived := make(chan struct{}) // a pull reached the server, so the one before is over
 	answers := make(chan int)      // its status, or 0 for no answer
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, ":pull") {
+			return // not Gná: other programs may probe new local ports
+		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		select {
 		case arrived <- struct{}{}:
