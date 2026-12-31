@@ -185,17 +185,26 @@ func (s *Store) PutCursor(ctx context.Context, sub subscription.Subscription, po
 	return tx.Commit()
 }
 
-func (s *Store) reported(ctx context.Context, db querier, subscriptionID int64, itemID string) (bool, error) {
-	var n int
-	err := db.QueryRowContext(ctx,
-		`SELECT count(*) FROM reported_item WHERE subscription_id = $1 AND item_id = $2`, subscriptionID, itemID,
-	).Scan(&n)
-	return n > 0, err
+// reported returns which of the changes' items were already part of an event.
+func reported(ctx context.Context, db querier, subscriptionID int64, changes []Change) (map[string]bool, error) {
+	ids := make([]string, len(changes))
+	for i, c := range changes {
+		ids[i] = c.Item
+	}
+	found, err := query(ctx, db, func(r row) (id string, err error) {
+		err = r.Scan(&id)
+		return id, err
+	}, `SELECT item_id FROM reported_item WHERE subscription_id = $1 AND item_id = ANY($2)`, subscriptionID, ids)
+	out := map[string]bool{}
+	for _, id := range found {
+		out[id] = true
+	}
+	return out, err
 }
 
-// Reported says whether an item (e.g. a Gmail message) was already part of an event.
-func (s *Store) Reported(ctx context.Context, subscriptionID int64, itemID string) (bool, error) {
-	return s.reported(ctx, s.db, subscriptionID, itemID)
+// Reported returns which of the changes' items (e.g. Gmail messages) were already part of an event.
+func (s *Store) Reported(ctx context.Context, subscriptionID int64, changes []Change) (map[string]bool, error) {
+	return reported(ctx, s.db, subscriptionID, changes)
 }
 
 // Change is one item that may be new, inside the object it belongs to (a message in a
@@ -306,12 +315,10 @@ func (s *Store) record(ctx context.Context, sub subscription.Subscription, chang
 		).Scan(&e.ID); err != nil {
 			return nil, err
 		}
-		for _, id := range ids {
-			if _, err := exec(ctx, tx,
-				`INSERT INTO reported_item (subscription_id, event_id, item_id, created_at) VALUES ($1, $2, $3, $4)`,
-				sub.ID, e.ID, id, at); err != nil {
-				return nil, err
-			}
+		if _, err := exec(ctx, tx,
+			`INSERT INTO reported_item (subscription_id, event_id, item_id, created_at) SELECT $1, $2, unnest($3::text[]), $4`,
+			sub.ID, e.ID, ids, at); err != nil {
+			return nil, err
 		}
 	}
 	if fallback && items > 0 {
@@ -338,19 +345,15 @@ func (s *Store) plan(ctx context.Context, db querier, sub subscription.Subscript
 	var objects []string
 	byObject := map[string][]string{}
 	described := map[string]Change{}
-	seen := map[string]bool{}
+	seen, err := reported(ctx, db, sub.ID, changes)
+	if err != nil {
+		return nil, err
+	}
 	for _, c := range changes {
 		if seen[c.Item] {
 			continue
 		}
 		seen[c.Item] = true
-		done, err := s.reported(ctx, db, sub.ID, c.Item)
-		if err != nil {
-			return nil, err
-		}
-		if done {
-			continue
-		}
 		if _, ok := byObject[c.Object]; !ok {
 			objects = append(objects, c.Object)
 		}

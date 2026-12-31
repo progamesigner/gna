@@ -66,7 +66,10 @@ const maxUnanswered = 3
 // reported without them. When Gmail fails to answer, the poll fails and is tried again,
 // but only until it is overdue: then the message is reported without its details.
 func (s *Source) describe(ctx context.Context, c *Client, sub subscription.Subscription, cursor *store.Cursor, found []store.Change) ([]store.Change, error) {
-	seen := map[string]bool{}
+	seen, err := s.Store.Reported(ctx, sub.ID, found)
+	if err != nil {
+		return nil, err
+	}
 	unanswered := 0
 	for i := range found {
 		id := found[i].Item
@@ -74,11 +77,7 @@ func (s *Source) describe(ctx context.Context, c *Client, sub subscription.Subsc
 			continue // only an item's first change counts
 		}
 		seen[id] = true
-		reported, err := s.Store.Reported(ctx, sub.ID, id)
-		if err != nil {
-			return nil, err
-		}
-		if reported || unanswered >= maxUnanswered {
+		if unanswered >= maxUnanswered {
 			continue
 		}
 		m, err := c.Message(ctx, id)
@@ -153,12 +152,16 @@ scan:
 		if err != nil {
 			return source.Result{}, err
 		}
+		page := make([]store.Change, len(msgs))
+		for i, m := range msgs {
+			page[i].Item = m.Id
+		}
+		reported, err := s.Store.Reported(ctx, sub.ID, page)
+		if err != nil {
+			return source.Result{}, err
+		}
 		for _, m := range msgs {
-			reported, err := s.Store.Reported(ctx, sub.ID, m.Id)
-			if err != nil {
-				return source.Result{}, err
-			}
-			if reported {
+			if reported[m.Id] {
 				continue
 			}
 			meta, err := c.Message(ctx, m.Id)
